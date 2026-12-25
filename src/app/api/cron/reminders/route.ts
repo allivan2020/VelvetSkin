@@ -1,6 +1,13 @@
 import { timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { sendMasterDigestTelegram } from '@/lib/reminders';
+import { retryPendingLeadNotifications } from '@/lib/lead-notify';
+import {
+  evaluateMonitorAndNotify,
+  pingHealthcheck,
+  recordCronAttempt,
+  recordDigestResult,
+} from '@/lib/monitor';
 
 export const dynamic = 'force-dynamic';
 
@@ -31,20 +38,51 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    await recordCronAttempt('reminders', { ok: true });
     const result = await sendMasterDigestTelegram();
+    await recordDigestResult({
+      ok: result.ok,
+      error: result.ok ? undefined : result.reason,
+    });
+
+    const retry = await retryPendingLeadNotifications();
+    await evaluateMonitorAndNotify();
+    await pingHealthcheck('HEALTHCHECKS_REMINDERS_URL', result.ok);
+
     if (!result.ok) {
+      await recordCronAttempt('reminders', {
+        ok: false,
+        error: result.reason,
+      });
       return NextResponse.json(
-        { ok: false, reason: result.reason },
+        { ok: false, reason: result.reason, retry },
         { status: 502 },
       );
     }
+
+    await recordCronAttempt('reminders', { ok: true });
     return NextResponse.json({
       ok: true,
       today: result.data.today.length,
       tomorrow: result.data.tomorrow.length,
+      retry,
     });
   } catch (e) {
-    console.error('Cron reminders error:', e);
+    console.error(
+      JSON.stringify({
+        src: 'cron',
+        event: 'reminders_fail',
+        kind: e instanceof Error ? e.name : 'error',
+      }),
+    );
+    try {
+      await recordCronAttempt('reminders', { ok: false, error: 'cron_failed' });
+      await recordDigestResult({ ok: false, error: 'cron_failed' });
+      await pingHealthcheck('HEALTHCHECKS_REMINDERS_URL', false);
+      await evaluateMonitorAndNotify();
+    } catch {
+      // Heartbeat write must not hide the original cron failure.
+    }
     return NextResponse.json({ error: 'Cron failed' }, { status: 500 });
   }
 }

@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:vs02": "tsx scripts/vs02-notify.test.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
@@ -41,8 +42,10 @@
     "babel-plugin-react-compiler": "1.0.0",
     "eslint": "^9",
     "eslint-config-next": "15.5.31",
+    "mongodb-memory-server": "^12.1.0",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.2.2",
+    "tsx": "^4.23.16",
     "typescript": "5.9.3"
   },
   "browserslist": [

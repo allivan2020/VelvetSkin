@@ -4,6 +4,12 @@ import {
   fetchAndSyncPersonalCalendar,
   getAppSettings,
 } from '@/lib/busy-calendar';
+import {
+  evaluateMonitorAndNotify,
+  pingHealthcheck,
+  recordCronAttempt,
+} from '@/lib/monitor';
+import { retryPendingLeadNotifications } from '@/lib/lead-notify';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,9 +39,13 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    await recordCronAttempt('busySync', { ok: true });
     const settings = await getAppSettings();
     const url = settings.personalIcsUrl || '';
     if (!url) {
+      await retryPendingLeadNotifications();
+      await evaluateMonitorAndNotify();
+      await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', true);
       return NextResponse.json({ ok: true, skipped: true, reason: 'no_url' });
     }
 
@@ -43,15 +53,37 @@ export async function GET(req: NextRequest) {
     if (!sync.ok) {
       settings.personalIcsLastError = sync.error || 'sync failed';
       await settings.save();
+      await recordCronAttempt('busySync', {
+        ok: false,
+        error: sync.error || 'sync_failed',
+      });
+      await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', false);
+      await evaluateMonitorAndNotify();
       return NextResponse.json(
         { ok: false, error: sync.error },
         { status: 502 },
       );
     }
 
+    await retryPendingLeadNotifications();
+    await recordCronAttempt('busySync', { ok: true });
+    await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', true);
+    await evaluateMonitorAndNotify();
     return NextResponse.json({ ok: true, count: sync.count });
   } catch (e) {
-    console.error('Cron busy-sync error:', e);
+    console.error(
+      JSON.stringify({
+        src: 'cron',
+        event: 'busy_sync_fail',
+        kind: e instanceof Error ? e.name : 'error',
+      }),
+    );
+    try {
+      await recordCronAttempt('busySync', { ok: false, error: 'cron_failed' });
+      await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', false);
+    } catch {
+      // Heartbeat write must not hide the original cron failure.
+    }
     return NextResponse.json({ error: 'Cron failed' }, { status: 500 });
   }
 }

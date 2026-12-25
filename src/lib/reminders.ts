@@ -6,7 +6,8 @@ import {
   localTodayStr,
   slotKey,
 } from '@/lib/appointments';
-import { escapeHtml, notifyTelegram } from '@/lib/api-helpers';
+import { escapeHtml } from '@/lib/api-helpers';
+import { notifyTelegram } from '@/lib/telegram';
 import {
   formatBusyNoteLine,
   listUpcomingBusyBlocks,
@@ -139,7 +140,22 @@ export async function sendMasterDigestTelegram(): Promise<
     console.error('Digest phone notes failed:', e);
   }
 
-  const tg = await notifyTelegram(html);
+  const tg = await notifyTelegram(html, { channel: 'digest' });
+  try {
+    const { recordDigestResult } = await import('@/lib/monitor');
+    await recordDigestResult({
+      ok: tg.ok,
+      error: tg.ok ? undefined : tg.reason,
+    });
+  } catch (e) {
+    console.error(
+      JSON.stringify({
+        src: 'telegram',
+        event: 'digest_state_write_fail',
+        kind: e instanceof Error ? e.name : 'error',
+      }),
+    );
+  }
   if (!tg.ok) {
     return { ok: false, reason: tg.reason, data };
   }

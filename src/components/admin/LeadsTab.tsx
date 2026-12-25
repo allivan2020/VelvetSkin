@@ -7,6 +7,13 @@ import AcceptLeadModal from './AcceptLeadModal';
 import { format } from 'date-fns';
 import { generateAndDownloadICS } from '@/lib/ics';
 
+type NotifyStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
+
+interface NotifyPartState {
+  status?: NotifyStatus;
+  lastKind?: string;
+}
+
 interface Lead {
   _id: string;
   name: string;
@@ -18,11 +25,31 @@ interface Lead {
   status: string;
   createdAt: string;
   aiSummary?: string;
+  notify?: {
+    lead?: NotifyPartState;
+    agent?: NotifyPartState;
+  };
+}
+
+function notifyLabel(status?: NotifyStatus): string {
+  if (status === 'sent') return 'надіслано';
+  if (status === 'pending' || status === 'sending') return 'надсилається';
+  if (status === 'unknown') return 'результат невідомий';
+  if (status === 'failed') return 'не доставлено';
+  return '';
+}
+
+function leadNotifyProblem(lead: Lead): boolean {
+  const leadStatus = lead.notify?.lead?.status;
+  const agentStatus = lead.notify?.agent?.status;
+  if (!leadStatus && !agentStatus) return false;
+  return leadStatus !== 'sent' || agentStatus !== 'sent';
 }
 
 export default function LeadsTab() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
+  const [resendingId, setResendingId] = useState<string | null>(null);
 
   const [actionModal, setActionModal] = useState<{
     isOpen: boolean;
@@ -108,6 +135,33 @@ export default function LeadsTab() {
       fetchLeads();
     } finally {
       setActionModal({ isOpen: false, type: null, lead: null });
+    }
+  };
+
+  const handleResend = async (lead: Lead) => {
+    if (resendingId) return;
+    setResendingId(lead._id);
+    try {
+      const res = await fetch('/api/admin/leads/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: lead._id }),
+      });
+      if (!res.ok) throw new Error();
+      const data = (await res.json()) as {
+        lead?: Lead;
+      };
+      const stillProblem = data.lead ? leadNotifyProblem(data.lead) : true;
+      if (stillProblem) {
+        toast.error('Частина повідомлень досі не доставлена');
+      } else {
+        toast.success('Недоставлені повідомлення надіслано');
+      }
+      await fetchLeads();
+    } catch {
+      toast.error('Не вдалося повторити відправку');
+    } finally {
+      setResendingId(null);
     }
   };
 
@@ -227,6 +281,35 @@ export default function LeadsTab() {
                     </p>
                   )}
                 </div>
+
+                {leadNotifyProblem(lead) && (
+                  <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wide text-amber-800">
+                      Telegram
+                    </p>
+                    <p className="text-xs text-amber-900 mt-1">
+                      Заявка: {notifyLabel(lead.notify?.lead?.status) || '—'}
+                      {' · '}
+                      Асистент: {notifyLabel(lead.notify?.agent?.status) || '—'}
+                    </p>
+                    {lead.notify?.lead?.status === 'unknown' ||
+                    lead.notify?.agent?.status === 'unknown' ? (
+                      <p className="text-[11px] text-amber-800 mt-1">
+                        Перевірте Telegram перед повторною відправкою.
+                      </p>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => handleResend(lead)}
+                      disabled={resendingId === lead._id}
+                      className="mt-2 text-xs font-bold text-amber-900 underline disabled:opacity-60"
+                    >
+                      {resendingId === lead._id
+                        ? 'Надсилання...'
+                        : 'Повторити недоставлене'}
+                    </button>
+                  </div>
+                )}
 
                 {/* БЛОК ІІ-Аналітики */}
                 {lead.aiSummary && (

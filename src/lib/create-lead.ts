@@ -14,10 +14,13 @@ import {
   errorResponse,
   escapeHtml,
   getClientIp,
-  notifyTelegram,
   rateLimit,
   verifyTurnstile,
 } from '@/lib/api-helpers';
+import {
+  deliverLeadNotifications,
+  emptyNotifyPart,
+} from '@/lib/lead-notify';
 import { createLeadSchema } from '@/lib/validation';
 import { NextResponse } from 'next/server';
 
@@ -111,19 +114,6 @@ export async function createPublicLead(req: Request) {
     safeSelections,
   );
 
-  const newLead = new Lead({
-    name,
-    contact,
-    experience: experience || 'Не вказано',
-    selections: safeSelections,
-    aiSummary,
-    type: leadType,
-    status: 'Новий',
-    createdAt: new Date(),
-  });
-
-  const savedLead = await newLead.save();
-
   const selectionsText = safeSelections.length
     ? escapeHtml(safeSelections.join(', '))
     : '—';
@@ -161,21 +151,38 @@ export async function createPublicLead(req: Request) {
     escapeHtml(draft),
   ].join('\n');
 
-  // Must await on Vercel — void fire-and-forget is dropped when the isolate freezes.
-  const tgLead = await notifyTelegram(leadNotice);
-  if (!tgLead.ok) {
-    console.error(
-      `[Telegram] Lead ${String(savedLead._id)} saved but lead notify failed:`,
-      tgLead.reason,
-    );
-  }
+  const newLead = new Lead({
+    name,
+    contact,
+    experience: experience || 'Не вказано',
+    selections: safeSelections,
+    aiSummary,
+    type: leadType,
+    status: 'Новий',
+    createdAt: new Date(),
+    notifyLeadText: leadNotice,
+    notifyAgentText: agentFollowUp,
+    notify: {
+      lead: emptyNotifyPart(),
+      agent: emptyNotifyPart(),
+    },
+  });
 
-  const tgAgent = await notifyTelegram(agentFollowUp);
-  if (!tgAgent.ok) {
+  const savedLead = await newLead.save();
+
+  // Must await on Vercel — void fire-and-forget is dropped when the isolate freezes.
+  // Lead is already stored; Telegram failure must not change the client response.
+  try {
+    await deliverLeadNotifications(String(savedLead._id));
+  } catch (e) {
     console.error(
-      `[Telegram] Lead ${String(savedLead._id)} agent follow-up failed:`,
-      tgAgent.reason,
+      JSON.stringify({
+        src: 'telegram',
+        event: 'lead_delivery_crash',
+        leadId: String(savedLead._id),
+      }),
     );
+    console.error('Lead delivery crashed after save:', e instanceof Error ? e.name : 'error');
   }
 
   return NextResponse.json({ success: true, id: savedLead._id });

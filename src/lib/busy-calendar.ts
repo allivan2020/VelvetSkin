@@ -379,9 +379,13 @@ function parseDurationMs(duration: string): number {
 
 export async function getAppSettings() {
   await connectToDatabase();
-  let doc = await AppSettings.findOne({ key: 'default' });
+  const doc = await AppSettings.findOneAndUpdate(
+    { key: 'default' },
+    { $setOnInsert: { key: 'default' } },
+    { upsert: true, returnDocument: 'after' },
+  );
   if (!doc) {
-    doc = await AppSettings.create({ key: 'default' });
+    throw new Error('AppSettings unavailable');
   }
   return doc;
 }

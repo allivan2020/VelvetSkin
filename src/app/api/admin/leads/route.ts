@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
+import { sanitizeLeadForAdmin } from '@/lib/lead-notify';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
 
@@ -17,7 +18,9 @@ export async function GET() {
     })
       .sort({ createdAt: -1 })
       .lean();
-    return NextResponse.json(leads);
+    return NextResponse.json(
+      leads.map((lead) => sanitizeLeadForAdmin(lead as Record<string, unknown>)),
+    );
   } catch (e) {
     return errorResponse('Помилка завантаження', 500, e);
   }
@@ -53,7 +56,9 @@ export async function PATCH(req: Request) {
     );
 
     if (!updated) return errorResponse('Заявку не знайдено', 404);
-    return NextResponse.json(updated);
+    return NextResponse.json(
+      sanitizeLeadForAdmin(updated.toObject() as Record<string, unknown>),
+    );
   } catch (e) {
     return errorResponse('Помилка оновлення', 500, e);
   }

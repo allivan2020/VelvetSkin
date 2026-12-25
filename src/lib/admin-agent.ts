@@ -386,7 +386,7 @@ async function handleNotifyMaster(argsJson: string): Promise<AgentResult> {
 
   const message = `🤖 <b>Асистент CRM</b>\n${escapeHtml(plain)}`;
 
-  const tg = await notifyTelegram(message);
+  const tg = await notifyTelegram(message, { channel: 'crm_agent' });
   if (!tg.ok) {
     return {
       reply: `Не вдалося надіслати в Telegram (${tg.reason}). Текст був:\n${plain.slice(0, 500)}`,
