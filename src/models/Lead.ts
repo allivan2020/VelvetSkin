@@ -51,6 +51,8 @@ const LeadSchema = new mongoose.Schema({
     default: null,
   },
   acceptedAt: { type: Date, default: null },
+  /** Client submission key. Not unique here — uniqueness lives on LeadIdempotency._id. */
+  idempotencyKey: { type: String, default: null },
 });
 
 export default mongoose.models.Lead || mongoose.model('Lead', LeadSchema);

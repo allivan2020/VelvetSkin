@@ -22,9 +22,24 @@ import {
   emptyNotifyPart,
 } from '@/lib/lead-notify';
 import { createLeadSchema } from '@/lib/validation';
+import {
+  claimIdempotencyKey,
+  completeIdempotencyKey,
+  findCompletedLeadByKey,
+  hashLeadPayload,
+  isValidIdempotencyKey,
+  releasePendingClaim,
+  takeOverStaleClaim,
+  waitForCompletedLead,
+} from '@/lib/lead-idempotency';
 import { NextResponse } from 'next/server';
 
 const AI_SUMMARY_TIMEOUT_MS = 3_000;
+
+export const createLeadTestHooks: {
+  beforeSave?: () => void | Promise<void>;
+  afterSave?: () => void | Promise<void>;
+} = {};
 
 function buildFallbackSummary(
   experience: string | undefined,
@@ -84,38 +99,36 @@ async function loadFreeWindows() {
   ]);
 }
 
-/** Shared public lead creation — used by /api/leads and legacy /api/admin/leads POST. */
-export async function createPublicLead(req: Request) {
-  const ip = getClientIp(req);
-  const limited = rateLimit(`leads:${ip}`, 3, 60_000);
-  if (!limited.ok) {
-    return errorResponse('Забагато запитів. Спробуйте пізніше.', 429);
-  }
+function replayResponse(leadId: unknown) {
+  return NextResponse.json({ success: true, id: leadId, replayed: true });
+}
 
-  const body = await req.json();
-  const parsed = createLeadSchema.safeParse(body);
-  if (!parsed.success) {
-    return errorResponse('Невірні дані заявки', 400);
-  }
-
-  const { name, contact, experience, selections, type, captcha } = parsed.data;
-  const leadType = type?.trim() || 'Квіз';
-
-  const captchaResult = await verifyTurnstile(captcha);
-  if (!captchaResult.ok) {
-    return errorResponse(captchaResult.error, 403);
-  }
-
-  await connectToDatabase();
-
-  const safeSelections = selections ?? [];
-  const aiSummary = await generateLeadSummaryWithTimeout(
-    experience,
-    safeSelections,
+function conflictResponse() {
+  return errorResponse(
+    'Цей ключ заявки вже використано з іншими даними.',
+    409,
   );
+}
 
-  const selectionsText = safeSelections.length
-    ? escapeHtml(safeSelections.join(', '))
+function inProgressResponse() {
+  return errorResponse('Заявка ще зберігається. Спробуйте ще раз.', 409);
+}
+
+async function persistAndNotifyLead(input: {
+  name: string;
+  contact: string;
+  experience?: string;
+  selections: string[];
+  leadType: string;
+  idempotencyKey?: string;
+}) {
+  const { name, contact, experience, selections, leadType, idempotencyKey } =
+    input;
+
+  const aiSummary = await generateLeadSummaryWithTimeout(experience, selections);
+
+  const selectionsText = selections.length
+    ? escapeHtml(selections.join(', '))
     : '—';
 
   let freeWindows: { date: string; time: string }[] = [];
@@ -155,7 +168,7 @@ export async function createPublicLead(req: Request) {
     name,
     contact,
     experience: experience || 'Не вказано',
-    selections: safeSelections,
+    selections,
     aiSummary,
     type: leadType,
     status: 'Новий',
@@ -166,9 +179,22 @@ export async function createPublicLead(req: Request) {
       lead: emptyNotifyPart(),
       agent: emptyNotifyPart(),
     },
+    idempotencyKey: idempotencyKey || null,
   });
 
+  if (createLeadTestHooks.beforeSave) {
+    await createLeadTestHooks.beforeSave();
+  }
+
   const savedLead = await newLead.save();
+
+  if (idempotencyKey) {
+    await completeIdempotencyKey(idempotencyKey, savedLead._id);
+  }
+
+  if (createLeadTestHooks.afterSave) {
+    await createLeadTestHooks.afterSave();
+  }
 
   // Must await on Vercel — void fire-and-forget is dropped when the isolate freezes.
   // Lead is already stored; Telegram failure must not change the client response.
@@ -182,8 +208,115 @@ export async function createPublicLead(req: Request) {
         leadId: String(savedLead._id),
       }),
     );
-    console.error('Lead delivery crashed after save:', e instanceof Error ? e.name : 'error');
+    console.error(
+      'Lead delivery crashed after save:',
+      e instanceof Error ? e.name : 'error',
+    );
   }
 
-  return NextResponse.json({ success: true, id: savedLead._id });
+  return savedLead;
+}
+
+async function resolveExistingKey(key: string, payloadHash: string) {
+  const existing = await findCompletedLeadByKey(key);
+  if (!existing) return null;
+
+  if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+    return conflictResponse();
+  }
+
+  if (existing.leadId && existing.status === 'completed') {
+    return replayResponse(existing.leadId);
+  }
+
+  const waited = await waitForCompletedLead(key);
+  if (waited?.payloadHash && waited.payloadHash !== payloadHash) {
+    return conflictResponse();
+  }
+  if (waited?.leadId && waited.status === 'completed') {
+    return replayResponse(waited.leadId);
+  }
+
+  return null;
+}
+
+/** Shared public lead creation — used by /api/leads and legacy /api/admin/leads POST. */
+export async function createPublicLead(req: Request) {
+  const ip = getClientIp(req);
+  const limited = rateLimit(`leads:${ip}`, 3, 60_000);
+  if (!limited.ok) {
+    return errorResponse('Забагато запитів. Спробуйте пізніше.', 429);
+  }
+
+  const body = await req.json();
+  const parsed = createLeadSchema.safeParse(body);
+  if (!parsed.success) {
+    return errorResponse('Невірні дані заявки', 400);
+  }
+
+  const { name, contact, experience, selections, type, captcha, idempotencyKey } =
+    parsed.data;
+  const leadType = type?.trim() || 'Квіз';
+  const safeSelections = selections ?? [];
+  const payloadHash = hashLeadPayload({
+    name,
+    contact,
+    experience,
+    selections: safeSelections,
+    type: leadType,
+  });
+
+  await connectToDatabase();
+
+  const keyed = Boolean(idempotencyKey && isValidIdempotencyKey(idempotencyKey));
+  let claimedHere = false;
+
+  if (keyed && idempotencyKey) {
+    const replay = await resolveExistingKey(idempotencyKey, payloadHash);
+    if (replay) return replay;
+
+    const claim = await claimIdempotencyKey(idempotencyKey, payloadHash);
+    if (claim.claimed) {
+      claimedHere = true;
+    } else {
+      const raced = await resolveExistingKey(idempotencyKey, payloadHash);
+      if (raced) return raced;
+      const takenOver = await takeOverStaleClaim(idempotencyKey, payloadHash);
+      if (!takenOver) {
+        return inProgressResponse();
+      }
+      claimedHere = true;
+    }
+  }
+
+  const captchaResult = await verifyTurnstile(captcha);
+  if (!captchaResult.ok) {
+    if (claimedHere && idempotencyKey) {
+      await releasePendingClaim(idempotencyKey);
+    }
+    return errorResponse(captchaResult.error, 403);
+  }
+
+  try {
+    const savedLead = await persistAndNotifyLead({
+      name,
+      contact,
+      experience,
+      selections: safeSelections,
+      leadType,
+      idempotencyKey: keyed ? idempotencyKey : undefined,
+    });
+    return NextResponse.json({ success: true, id: savedLead._id });
+  } catch (error) {
+    if (keyed && idempotencyKey) {
+      const recovered = await findCompletedLeadByKey(idempotencyKey);
+      if (recovered?.leadId) {
+        return replayResponse(recovered.leadId);
+      }
+      if (claimedHere) {
+        await releasePendingClaim(idempotencyKey);
+      }
+    }
+    throw error;
+  }
 }
