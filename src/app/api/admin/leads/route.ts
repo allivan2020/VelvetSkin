@@ -49,6 +49,13 @@ export async function PATCH(req: Request) {
     }
 
     const { id, status } = parsed.data;
+    if (status === 'Конвертовано') {
+      return errorResponse(
+        'Прийняти заявку можна лише через оформлення запису.',
+        409,
+      );
+    }
+
     const updated = await Lead.findByIdAndUpdate(
       id,
       { status },
@@ -56,7 +63,7 @@ export async function PATCH(req: Request) {
     );
 
     if (!updated) return errorResponse('Заявку не знайдено', 404);
-    if (status === 'Конвертовано' || status === 'Відмова') {
+    if (status === 'Відмова') {
       await resolveNotifyIncident(id);
     }
     const fresh = await Lead.findById(id).lean();

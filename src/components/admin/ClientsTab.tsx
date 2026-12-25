@@ -95,10 +95,11 @@ export default function ClientsTab() {
         // Миттєво не перезапитуємо всю базу, UI вже оновлено (Optimistic UI)
         toast.success('Оновлено!');
       } else {
-        throw new Error('Помилка');
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || 'Помилка оновлення');
       }
-    } catch {
-      toast.error('Помилка оновлення');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Помилка оновлення');
       fetchClients(); // Відкат у разі помилки
     }
   };

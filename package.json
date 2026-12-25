@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:vs02": "tsx scripts/vs02-notify.test.ts"
+    "test:vs02": "tsx scripts/vs02-notify.test.ts",
+    "test:vs03": "tsx scripts/vs03-accept.test.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

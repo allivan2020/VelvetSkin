@@ -7,6 +7,8 @@ import {
   objectIdSchema,
   patchClientSchema,
 } from '@/lib/validation';
+import { formatSlotUk } from '@/lib/appointments';
+import { findFutureAppointmentConflict } from '@/lib/accept-lead';
 
 export async function GET() {
   try {
@@ -24,7 +26,10 @@ export async function POST(req: Request) {
     const body = await req.json();
     const parsed = createClientSchema.safeParse(body);
     if (!parsed.success) {
-      return errorResponse('Невірні дані клієнта', 400);
+      return errorResponse(
+        'Невірні дані клієнта. Перевірте дату і час запису.',
+        400,
+      );
     }
 
     const {
@@ -59,6 +64,30 @@ export async function POST(req: Request) {
     };
 
     const existingClient = await Client.findOne({ phone });
+
+    if (
+      existingClient &&
+      (nextAppointment !== undefined || nextAppointmentTime !== undefined)
+    ) {
+      const conflict = await findFutureAppointmentConflict(phone);
+      if (conflict) {
+        return NextResponse.json(
+          {
+            error: `У клієнта вже є майбутній запис на ${formatSlotUk(
+              String(conflict.nextAppointment),
+              conflict.nextAppointmentTime || '10:00',
+            )}. Календар не змінено.`,
+            code: 'APPOINTMENT_CONFLICT',
+            existingAppointment: {
+              date: conflict.nextAppointment,
+              time: conflict.nextAppointmentTime || '10:00',
+              service: conflict.nextAppointmentService || '',
+            },
+          },
+          { status: 409 },
+        );
+      }
+    }
 
     if (existingClient) {
       existingClient.visits.push(newVisit);
@@ -105,7 +134,10 @@ export async function PATCH(req: Request) {
     const body = await req.json();
     const parsed = patchClientSchema.safeParse(body);
     if (!parsed.success) {
-      return errorResponse('Невірні дані оновлення', 400);
+      return errorResponse(
+        'Невірні дані оновлення. Перевірте дату і час запису.',
+        400,
+      );
     }
 
     const {
