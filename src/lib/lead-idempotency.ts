@@ -75,7 +75,15 @@ export async function findCompletedLeadByKey(key: string) {
       _id: key,
       status: { $ne: 'completed' },
     },
-    { $set: { leadId: lead._id, status: 'completed' } },
+    {
+      $set: {
+        leadId: lead._id,
+        status: 'completed',
+        preparedAiSummary: '',
+        preparedLeadText: '',
+        preparedAgentText: '',
+      },
+    },
   );
   const completed = await LeadIdempotency.findById(key).lean();
   if (completed?.status === 'completed' && completed.leadId) {
@@ -216,7 +224,15 @@ export async function completeIdempotencyKey(
       status: 'pending',
       leadId: null,
     },
-    { $set: { leadId, status: 'completed' } },
+    {
+      $set: {
+        leadId,
+        status: 'completed',
+        preparedAiSummary: '',
+        preparedLeadText: '',
+        preparedAgentText: '',
+      },
+    },
     { session },
   );
   if (completed.modifiedCount !== 1) {

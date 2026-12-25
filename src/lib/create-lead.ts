@@ -320,12 +320,20 @@ async function settleExistingKey(
   return null;
 }
 
-async function recoverOwnedResult(key: string) {
-  const recovered = await findCompletedLeadByKey(key);
-  if (recovered?.leadId && recovered.status === 'completed') {
-    return replayResponse(recovered.leadId);
+function replayCompletedResult(
+  recovered: { leadId?: unknown; status?: string; payloadHash?: string } | null,
+  payloadHash: string,
+) {
+  if (!recovered?.leadId || recovered.status !== 'completed') return null;
+  if (recovered.payloadHash !== payloadHash) {
+    return conflictResponse();
   }
-  return inProgressResponse();
+  return replayResponse(recovered.leadId);
+}
+
+async function recoverOwnedResult(key: string, payloadHash: string) {
+  const recovered = await findCompletedLeadByKey(key);
+  return replayCompletedResult(recovered, payloadHash) || inProgressResponse();
 }
 
 /** Shared public lead creation — used by /api/leads and legacy /api/admin/leads POST. */
@@ -430,7 +438,7 @@ export async function createPublicLead(req: Request) {
         prepared,
       );
       if (!stored) {
-        return recoverOwnedResult(idempotencyKey);
+        return recoverOwnedResult(idempotencyKey, payloadHash);
       }
     }
 
@@ -448,9 +456,8 @@ export async function createPublicLead(req: Request) {
   } catch (error) {
     if (keyed && idempotencyKey) {
       const recovered = await findCompletedLeadByKey(idempotencyKey);
-      if (recovered?.leadId) {
-        return replayResponse(recovered.leadId);
-      }
+      const replay = replayCompletedResult(recovered, payloadHash);
+      if (replay) return replay;
       if (error instanceof LostIdempotencyOwnershipError) {
         return inProgressResponse();
       }

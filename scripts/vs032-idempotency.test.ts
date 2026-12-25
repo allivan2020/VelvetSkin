@@ -775,6 +775,213 @@ async function main() {
     assert((await Lead.countDocuments()) === 0, 'invalid turnstile created no lead');
   });
 
+  await run('R1 recovery does not replay a different payload', async () => {
+    const ip = nextIp();
+    const key = randomUUID();
+    const captchaA = `tok-${randomUUID()}`;
+    const bodyA = bookingBody({
+      idempotencyKey: key,
+      captcha: captchaA,
+      name: 'Olena Booking',
+      contact: '+380501112233',
+    });
+    const bodyC = bookingBody({
+      idempotencyKey: key,
+      name: 'Iryna Other',
+      contact: '+380671119999',
+      captcha: `tok-${randomUUID()}`,
+    });
+    let releaseA: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let paused = false;
+    createLeadTestHooks.beforeSave = async () => {
+      if (paused) return;
+      paused = true;
+      await gate;
+    };
+
+    const aPromise = createPublicLead(leadRequest(ip, bodyA));
+    try {
+      await waitUntil(() => paused, 5_000, 'A paused before save');
+      await backdatePendingClaim(key);
+      const bRes = await createPublicLead(
+        leadRequest(ip, { ...bodyA, captcha: captchaA }),
+      );
+      assert(bRes.status === 403, `B used captcha got ${bRes.status}`);
+      assert(
+        (await LeadIdempotency.countDocuments({ _id: key })) === 0,
+        'B released the reservation',
+      );
+      const cRes = await createPublicLead(leadRequest(ip, bodyC));
+      const cJson = await readJson(cRes);
+      assert(cRes.status === 200 && cJson.id, 'C saved with a new payload');
+      const completedBeforeA = await LeadIdempotency.findById(key).lean();
+      releaseA();
+      const aRes = await aPromise;
+      const aJson = await readJson(aRes);
+      assert(aRes.status === 409, `A recovery got ${aRes.status}`);
+      assert(!aJson.success, 'A recovery is not success');
+      assert(!aJson.replayed, 'A recovery is not a replay');
+      assert(!aJson.id, 'A did not receive a foreign leadId');
+      assert(aJson.id !== cJson.id, 'A response does not expose C leadId');
+      const savedC = await Lead.findById(cJson.id).lean();
+      assert(savedC?.name === bodyC.name, 'C name unchanged');
+      assert(savedC?.contact === bodyC.contact, 'C contact unchanged');
+      const completedAfterA = await LeadIdempotency.findById(key).lean();
+      assert(completedAfterA?.status === 'completed', 'C reservation stayed completed');
+      assert(
+        String(completedAfterA?.leadId) === String(completedBeforeA?.leadId),
+        'C leadId unchanged',
+      );
+      assert(
+        completedAfterA?.payloadHash === completedBeforeA?.payloadHash,
+        'C payloadHash unchanged',
+      );
+      assert((await Lead.countDocuments()) === 1, 'R1 created one lead');
+      assert(
+        telegramCalls.filter((c) => c.text.includes('НОВА ЗАЯВКА')).length === 1,
+        'R1 sent one lead telegram',
+      );
+      assert(
+        telegramCalls.filter((c) => c.text.includes('Асистент CRM')).length === 1,
+        'R1 sent one agent telegram',
+      );
+    } finally {
+      releaseA();
+      await aPromise.catch(() => undefined);
+    }
+  });
+
+  await run('R2 completed record does not keep prepared texts', async () => {
+    const body = bookingBody();
+    const saved = await readJson(
+      await createPublicLead(leadRequest(nextIp(), body)),
+    );
+    assert(saved.id, 'lead saved');
+    const record = await LeadIdempotency.findById(body.idempotencyKey).lean();
+    assert(record?.status === 'completed', 'record completed');
+    assert(String(record?.leadId) === saved.id, 'completed leadId stored');
+    assert(record?.payloadHash, 'payloadHash kept');
+    assert(!record?.preparedAiSummary, 'completed cleared preparedAiSummary');
+    assert(!record?.preparedLeadText, 'completed cleared preparedLeadText');
+    assert(!record?.preparedAgentText, 'completed cleared preparedAgentText');
+    const serialized = JSON.stringify(record);
+    assert(!serialized.includes(body.contact || ''), 'completed record has no contact');
+    assert(!serialized.includes(body.name || ''), 'completed record has no name');
+  });
+
+  await run('R2 replay still returns the original leadId', async () => {
+    const body = bookingBody();
+    const first = await readJson(
+      await createPublicLead(leadRequest(nextIp(), body)),
+    );
+    const replay = await readJson(
+      await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      ),
+    );
+    assert(replay.replayed === true, 'retry is a replay');
+    assert(replay.id === first.id, 'replay returns original leadId');
+    assert((await Lead.countDocuments()) === 1, 'replay created no extra lead');
+  });
+
+  await run('R2 takeover still reuses prepared AI once', async () => {
+    const key = randomUUID();
+    const body = bookingBody({ idempotencyKey: key, captcha: `tok-${randomUUID()}` });
+    let releaseA: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let paused = false;
+    createLeadTestHooks.beforeSave = async () => {
+      if (paused) return;
+      paused = true;
+      await gate;
+    };
+
+    const aPromise = createPublicLead(leadRequest(nextIp(), body));
+    try {
+      await waitUntil(() => paused, 5_000, 'R2 owner paused before save');
+      const pending = await LeadIdempotency.findById(key).lean();
+      assert(pending?.preparedLeadText, 'pending kept prepared lead text');
+      assert(
+        String(pending?.preparedLeadText).includes(body.contact || ''),
+        'pending prepared text still has contact for takeover',
+      );
+      await backdatePendingClaim(key);
+      const bRes = await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      );
+      const bJson = await readJson(bRes);
+      assert(bRes.status === 200 && bJson.id, 'takeover saved');
+      releaseA();
+      await aPromise;
+      const completed = await LeadIdempotency.findById(key).lean();
+      assert(completed?.status === 'completed', 'takeover completed');
+      assert(!completed?.preparedLeadText, 'takeover cleared prepared texts');
+      assert(groqCalls === 1, `takeover reused prepared AI, got ${groqCalls}`);
+      assert((await Lead.countDocuments()) === 1, 'takeover created one lead');
+    } finally {
+      releaseA();
+      await aPromise.catch(() => undefined);
+    }
+  });
+
+  await run('R2 recovery to completed clears prepared texts', async () => {
+    const body = bookingBody();
+    const saved = await readJson(
+      await createPublicLead(leadRequest(nextIp(), body)),
+    );
+    assert(saved.id, 'lead saved for recovery');
+    await LeadIdempotency.updateOne(
+      { _id: body.idempotencyKey },
+      {
+        $set: {
+          status: 'pending',
+          leadId: null,
+          preparedAiSummary: 'tmp-ai',
+          preparedLeadText: `Контакт: ${body.contact}`,
+          preparedAgentText: `Чернетка: ${body.contact}`,
+        },
+      },
+      { timestamps: false },
+    );
+    const recovered = await readJson(
+      await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      ),
+    );
+    assert(recovered.id === saved.id, 'recovery returns original leadId');
+    const record = await LeadIdempotency.findById(body.idempotencyKey).lean();
+    assert(record?.status === 'completed', 'recovery marked completed');
+    assert(!record?.preparedAiSummary, 'recovery cleared preparedAiSummary');
+    assert(!record?.preparedLeadText, 'recovery cleared preparedLeadText');
+    assert(!record?.preparedAgentText, 'recovery cleared preparedAgentText');
+    assert(
+      !JSON.stringify(record).includes(body.contact || ''),
+      'recovery record has no contact',
+    );
+  });
+
+  await run('R2 deleted lead leaves no contact texts in idempotency', async () => {
+    const body = bookingBody();
+    const saved = await readJson(
+      await createPublicLead(leadRequest(nextIp(), body)),
+    );
+    assert(saved.id, 'lead saved before delete');
+    await Lead.deleteMany({});
+    const record = await LeadIdempotency.findById(body.idempotencyKey).lean();
+    assert(record?.payloadHash, 'payloadHash remains after lead delete');
+    assert(String(record?.leadId) === saved.id, 'leadId remains after lead delete');
+    assert(!record?.preparedLeadText, 'no prepared lead text after delete');
+    assert(!record?.preparedAgentText, 'no prepared agent text after delete');
+    const serialized = JSON.stringify(record);
+    assert(!serialized.includes(body.contact || ''), 'no phone after lead delete');
+    assert(!serialized.includes(body.name || ''), 'no name after lead delete');
+  });
+
   const failed = results.filter((item) => !item.ok);
   console.log(`\n${results.length - failed.length}/${results.length} passed`);
   await mongoose.disconnect();
