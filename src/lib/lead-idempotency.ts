@@ -1,4 +1,5 @@
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
+import type { ClientSession } from 'mongoose';
 import Lead from '@/models/Lead';
 import LeadIdempotency from '@/models/LeadIdempotency';
 
@@ -7,7 +8,7 @@ export const IDEMPOTENCY_KEY_PATTERN =
 
 const PENDING_WAIT_MS = 8_000;
 const PENDING_POLL_MS = 50;
-const STALE_PENDING_MS = 20_000;
+export const STALE_PENDING_MS = 20_000;
 
 export type LeadBusinessPayload = {
   name: string;
@@ -16,6 +17,19 @@ export type LeadBusinessPayload = {
   selections?: string[];
   type?: string;
 };
+
+export type PreparedLeadPayload = {
+  aiSummary: string;
+  leadText: string;
+  agentText: string;
+};
+
+export class LostIdempotencyOwnershipError extends Error {
+  constructor() {
+    super('idempotency_ownership_lost');
+    this.name = 'LostIdempotencyOwnershipError';
+  }
+}
 
 export function isValidIdempotencyKey(value: string | undefined | null): boolean {
   return Boolean(value && IDEMPOTENCY_KEY_PATTERN.test(value));
@@ -36,6 +50,19 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function preparedFromRecord(record: {
+  preparedAiSummary?: string;
+  preparedLeadText?: string;
+  preparedAgentText?: string;
+} | null): PreparedLeadPayload | null {
+  if (!record?.preparedLeadText || !record.preparedAgentText) return null;
+  return {
+    aiSummary: record.preparedAiSummary || '',
+    leadText: record.preparedLeadText,
+    agentText: record.preparedAgentText,
+  };
+}
+
 export async function findCompletedLeadByKey(key: string) {
   const record = await LeadIdempotency.findById(key).lean();
   if (record?.leadId && record.status === 'completed') {
@@ -44,14 +71,31 @@ export async function findCompletedLeadByKey(key: string) {
   const lead = await Lead.findOne({ idempotencyKey: key }).select('_id').lean();
   if (!lead) return record;
   await LeadIdempotency.updateOne(
-    { _id: key },
+    {
+      _id: key,
+      status: { $ne: 'completed' },
+    },
     { $set: { leadId: lead._id, status: 'completed' } },
   );
+  const completed = await LeadIdempotency.findById(key).lean();
+  if (completed?.status === 'completed' && completed.leadId) {
+    return completed;
+  }
   return {
     ...(record || { _id: key, payloadHash: '' }),
     leadId: lead._id,
     status: 'completed' as const,
   };
+}
+
+export function isPendingClaimStale(record: {
+  status?: string;
+  leadId?: unknown;
+  updatedAt?: Date | string | null;
+} | null) {
+  if (!record || record.status !== 'pending' || record.leadId) return false;
+  if (!record.updatedAt) return false;
+  return Date.now() - new Date(record.updatedAt).getTime() >= STALE_PENDING_MS;
 }
 
 export async function waitForCompletedLead(key: string) {
@@ -65,23 +109,26 @@ export async function waitForCompletedLead(key: string) {
 }
 
 export async function claimIdempotencyKey(key: string, payloadHash: string) {
+  const claimId = randomUUID();
   try {
     await LeadIdempotency.create({
       _id: key,
       payloadHash,
+      claimId,
       status: 'pending',
       leadId: null,
     });
-    return { claimed: true as const };
+    return { claimed: true as const, claimId };
   } catch (error) {
     const code = (error as { code?: number }).code;
     if (code !== 11000) throw error;
-    return { claimed: false as const };
+    return { claimed: false as const, claimId: null };
   }
 }
 
 export async function takeOverStaleClaim(key: string, payloadHash: string) {
   const staleBefore = new Date(Date.now() - STALE_PENDING_MS);
+  const claimId = randomUUID();
   const taken = await LeadIdempotency.findOneAndUpdate(
     {
       _id: key,
@@ -90,23 +137,110 @@ export async function takeOverStaleClaim(key: string, payloadHash: string) {
       leadId: null,
       updatedAt: { $lte: staleBefore },
     },
-    { $set: { updatedAt: new Date() } },
+    { $set: { claimId, updatedAt: new Date() } },
     { returnDocument: 'after' },
   ).lean();
-  return Boolean(taken);
+  if (!taken || taken.claimId !== claimId) {
+    return { taken: false as const, claimId: null, prepared: null };
+  }
+  return {
+    taken: true as const,
+    claimId,
+    prepared: preparedFromRecord(taken),
+  };
 }
 
-export async function completeIdempotencyKey(key: string, leadId: unknown) {
-  await LeadIdempotency.updateOne(
-    { _id: key },
-    { $set: { leadId, status: 'completed' } },
+export async function storePreparedPayload(
+  key: string,
+  claimId: string,
+  prepared: PreparedLeadPayload,
+) {
+  const stored = await LeadIdempotency.updateOne(
+    {
+      _id: key,
+      claimId,
+      status: 'pending',
+      leadId: null,
+    },
+    {
+      $set: {
+        preparedAiSummary: prepared.aiSummary,
+        preparedLeadText: prepared.leadText,
+        preparedAgentText: prepared.agentText,
+      },
+    },
   );
+  return stored.matchedCount === 1;
 }
 
-export async function releasePendingClaim(key: string) {
+export async function readPreparedPayload(key: string, claimId: string) {
+  const record = await LeadIdempotency.findOne({
+    _id: key,
+    claimId,
+    status: 'pending',
+  }).lean();
+  return preparedFromRecord(record);
+}
+
+export async function assertClaimOwnership(
+  key: string,
+  claimId: string,
+  session: ClientSession,
+) {
+  const owned = await LeadIdempotency.findOneAndUpdate(
+    {
+      _id: key,
+      claimId,
+      status: 'pending',
+      leadId: null,
+    },
+    { $set: { updatedAt: new Date() } },
+    { session, returnDocument: 'after' },
+  ).lean();
+  if (!owned) {
+    throw new LostIdempotencyOwnershipError();
+  }
+  return owned;
+}
+
+export async function completeIdempotencyKey(
+  key: string,
+  claimId: string,
+  leadId: unknown,
+  session: ClientSession,
+) {
+  const completed = await LeadIdempotency.updateOne(
+    {
+      _id: key,
+      claimId,
+      status: 'pending',
+      leadId: null,
+    },
+    { $set: { leadId, status: 'completed' } },
+    { session },
+  );
+  if (completed.modifiedCount !== 1) {
+    throw new LostIdempotencyOwnershipError();
+  }
+}
+
+export async function releasePendingClaim(key: string, claimId: string) {
   await LeadIdempotency.deleteOne({
     _id: key,
+    claimId,
     status: 'pending',
     leadId: null,
   });
+}
+
+export async function isClaimOwner(key: string, claimId: string) {
+  const record = await LeadIdempotency.findOne({
+    _id: key,
+    claimId,
+    status: 'pending',
+    leadId: null,
+  })
+    .select('_id')
+    .lean();
+  return Boolean(record);
 }

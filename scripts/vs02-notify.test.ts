@@ -979,11 +979,17 @@ async function main() {
     telegramMode = 'ok';
     telegramDelayMs = 250;
     const stale = evaluateMonitorAndNotify();
-    for (let i = 0; i < 20; i++) {
+    const claimDeadline = Date.now() + 5_000;
+    let claimed = false;
+    while (Date.now() < claimDeadline) {
       const current = await AppSettings.findOne({ key: 'default' }).lean();
-      if (current?.monitorAlertClaimId) break;
+      if (current?.monitorAlertClaimId) {
+        claimed = true;
+        break;
+      }
       await sleep(10);
     }
+    assert(claimed, 'stale worker claimed alert lock');
     await AppSettings.updateOne(
       { key: 'default' },
       { $set: { monitorAlertLockUntil: new Date(Date.now() - 1000) } },

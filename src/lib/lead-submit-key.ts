@@ -6,6 +6,8 @@ export type LeadSubmitPayload = {
   type?: string;
 };
 
+const OBJECT_ID_PATTERN = /^[a-f\d]{24}$/i;
+
 export function createLeadIdempotencyKey() {
   return crypto.randomUUID();
 }
@@ -20,15 +22,22 @@ export function fingerprintLeadPayload(payload: LeadSubmitPayload) {
   });
 }
 
+export function readMongoObjectId(value: unknown): string | null {
+  if (typeof value === 'string' && OBJECT_ID_PATTERN.test(value)) {
+    return value;
+  }
+  if (value && typeof value === 'object' && '$oid' in value) {
+    const oid = (value as { $oid?: unknown }).$oid;
+    if (typeof oid === 'string' && OBJECT_ID_PATTERN.test(oid)) {
+      return oid;
+    }
+  }
+  return null;
+}
+
 export function readLeadSuccess(body: unknown): string | null {
   if (!body || typeof body !== 'object') return null;
   const data = body as { success?: unknown; id?: unknown };
   if (data.success !== true) return null;
-  if (typeof data.id === 'string' && data.id.trim()) return data.id;
-  if (data.id && typeof data.id === 'object' && '$oid' in (data.id as object)) {
-    const oid = (data.id as { $oid?: unknown }).$oid;
-    return typeof oid === 'string' ? oid : null;
-  }
-  if (data.id != null) return String(data.id);
-  return null;
+  return readMongoObjectId(data.id);
 }

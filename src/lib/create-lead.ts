@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import connectToDatabase from '@/lib/mongodb';
 import Lead from '@/models/Lead';
 import Client from '@/models/Client';
@@ -23,14 +24,20 @@ import {
 } from '@/lib/lead-notify';
 import { createLeadSchema } from '@/lib/validation';
 import {
+  assertClaimOwnership,
   claimIdempotencyKey,
   completeIdempotencyKey,
   findCompletedLeadByKey,
   hashLeadPayload,
   isValidIdempotencyKey,
+  LostIdempotencyOwnershipError,
+  isPendingClaimStale,
+  readPreparedPayload,
   releasePendingClaim,
+  storePreparedPayload,
   takeOverStaleClaim,
   waitForCompletedLead,
+  type PreparedLeadPayload,
 } from '@/lib/lead-idempotency';
 import { NextResponse } from 'next/server';
 
@@ -114,17 +121,19 @@ function inProgressResponse() {
   return errorResponse('Заявка ще зберігається. Спробуйте ще раз.', 409);
 }
 
-async function persistAndNotifyLead(input: {
+async function prepareLeadPayload(input: {
   name: string;
   contact: string;
   experience?: string;
   selections: string[];
   leadType: string;
-  idempotencyKey?: string;
-}) {
-  const { name, contact, experience, selections, leadType, idempotencyKey } =
-    input;
+  existing?: PreparedLeadPayload | null;
+}): Promise<PreparedLeadPayload> {
+  if (input.existing?.leadText && input.existing.agentText) {
+    return input.existing;
+  }
 
+  const { name, contact, experience, selections, leadType } = input;
   const aiSummary = await generateLeadSummaryWithTimeout(experience, selections);
 
   const selectionsText = selections.length
@@ -164,48 +173,24 @@ async function persistAndNotifyLead(input: {
     escapeHtml(draft),
   ].join('\n');
 
-  const newLead = new Lead({
-    name,
-    contact,
-    experience: experience || 'Не вказано',
-    selections,
+  return {
     aiSummary,
-    type: leadType,
-    status: 'Новий',
-    createdAt: new Date(),
-    notifyLeadText: leadNotice,
-    notifyAgentText: agentFollowUp,
-    notify: {
-      lead: emptyNotifyPart(),
-      agent: emptyNotifyPart(),
-    },
-    idempotencyKey: idempotencyKey || null,
-  });
+    leadText: leadNotice,
+    agentText: agentFollowUp,
+  };
+}
 
-  if (createLeadTestHooks.beforeSave) {
-    await createLeadTestHooks.beforeSave();
-  }
-
-  const savedLead = await newLead.save();
-
-  if (idempotencyKey) {
-    await completeIdempotencyKey(idempotencyKey, savedLead._id);
-  }
-
-  if (createLeadTestHooks.afterSave) {
-    await createLeadTestHooks.afterSave();
-  }
-
+async function notifySavedLead(leadId: string) {
   // Must await on Vercel — void fire-and-forget is dropped when the isolate freezes.
   // Lead is already stored; Telegram failure must not change the client response.
   try {
-    await deliverLeadNotifications(String(savedLead._id));
+    await deliverLeadNotifications(leadId);
   } catch (e) {
     console.error(
       JSON.stringify({
         src: 'telegram',
         event: 'lead_delivery_crash',
-        leadId: String(savedLead._id),
+        leadId,
       }),
     );
     console.error(
@@ -213,11 +198,103 @@ async function persistAndNotifyLead(input: {
       e instanceof Error ? e.name : 'error',
     );
   }
-
-  return savedLead;
 }
 
-async function resolveExistingKey(key: string, payloadHash: string) {
+async function commitLead(input: {
+  name: string;
+  contact: string;
+  experience?: string;
+  selections: string[];
+  leadType: string;
+  prepared: PreparedLeadPayload;
+  idempotencyKey?: string;
+  claimId?: string;
+}) {
+  const {
+    name,
+    contact,
+    experience,
+    selections,
+    leadType,
+    prepared,
+    idempotencyKey,
+    claimId,
+  } = input;
+
+  const leadDoc = {
+    name,
+    contact,
+    experience: experience || 'Не вказано',
+    selections,
+    aiSummary: prepared.aiSummary,
+    type: leadType,
+    status: 'Новий',
+    createdAt: new Date(),
+    notifyLeadText: prepared.leadText,
+    notifyAgentText: prepared.agentText,
+    notify: {
+      lead: emptyNotifyPart(),
+      agent: emptyNotifyPart(),
+    },
+    idempotencyKey: idempotencyKey || null,
+  };
+
+  if (!idempotencyKey || !claimId) {
+    if (createLeadTestHooks.beforeSave) {
+      await createLeadTestHooks.beforeSave();
+    }
+    const savedLead = await new Lead(leadDoc).save();
+    if (createLeadTestHooks.afterSave) {
+      await createLeadTestHooks.afterSave();
+    }
+    await notifySavedLead(String(savedLead._id));
+    return savedLead;
+  }
+
+  if (createLeadTestHooks.beforeSave) {
+    await createLeadTestHooks.beforeSave();
+  }
+
+  const session = await mongoose.startSession();
+  let savedId: string | null = null;
+  try {
+    await session.withTransaction(async () => {
+      await assertClaimOwnership(idempotencyKey, claimId, session);
+      const created = await Lead.create([leadDoc], { session });
+      const savedLead = created[0];
+      if (!savedLead) {
+        throw new Error('lead_create_failed');
+      }
+      await completeIdempotencyKey(
+        idempotencyKey,
+        claimId,
+        savedLead._id,
+        session,
+      );
+      savedId = String(savedLead._id);
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  if (!savedId) {
+    throw new Error('lead_commit_failed');
+  }
+
+  if (createLeadTestHooks.afterSave) {
+    await createLeadTestHooks.afterSave();
+  }
+
+  await notifySavedLead(savedId);
+  return { _id: savedId };
+}
+
+async function settleExistingKey(
+  key: string,
+  payloadHash: string,
+  wait: boolean,
+  waitState?: { waited: boolean },
+) {
   const existing = await findCompletedLeadByKey(key);
   if (!existing) return null;
 
@@ -229,6 +306,9 @@ async function resolveExistingKey(key: string, payloadHash: string) {
     return replayResponse(existing.leadId);
   }
 
+  if (!wait || isPendingClaimStale(existing) || waitState?.waited) return null;
+
+  if (waitState) waitState.waited = true;
   const waited = await waitForCompletedLead(key);
   if (waited?.payloadHash && waited.payloadHash !== payloadHash) {
     return conflictResponse();
@@ -238,6 +318,14 @@ async function resolveExistingKey(key: string, payloadHash: string) {
   }
 
   return null;
+}
+
+async function recoverOwnedResult(key: string) {
+  const recovered = await findCompletedLeadByKey(key);
+  if (recovered?.leadId && recovered.status === 'completed') {
+    return replayResponse(recovered.leadId);
+  }
+  return inProgressResponse();
 }
 
 /** Shared public lead creation — used by /api/leads and legacy /api/admin/leads POST. */
@@ -269,42 +357,92 @@ export async function createPublicLead(req: Request) {
   await connectToDatabase();
 
   const keyed = Boolean(idempotencyKey && isValidIdempotencyKey(idempotencyKey));
-  let claimedHere = false;
+  let claimId: string | null = null;
+  let preparedHint: PreparedLeadPayload | null = null;
 
   if (keyed && idempotencyKey) {
-    const replay = await resolveExistingKey(idempotencyKey, payloadHash);
-    if (replay) return replay;
+    const waitState = { waited: false };
+    const settled = await settleExistingKey(
+      idempotencyKey,
+      payloadHash,
+      true,
+      waitState,
+    );
+    if (settled) return settled;
 
     const claim = await claimIdempotencyKey(idempotencyKey, payloadHash);
-    if (claim.claimed) {
-      claimedHere = true;
+    if (claim.claimed && claim.claimId) {
+      claimId = claim.claimId;
     } else {
-      const raced = await resolveExistingKey(idempotencyKey, payloadHash);
+      const raced = await settleExistingKey(
+        idempotencyKey,
+        payloadHash,
+        true,
+        waitState,
+      );
       if (raced) return raced;
-      const takenOver = await takeOverStaleClaim(idempotencyKey, payloadHash);
-      if (!takenOver) {
+      const taken = await takeOverStaleClaim(idempotencyKey, payloadHash);
+      if (!taken.taken || !taken.claimId) {
         return inProgressResponse();
       }
-      claimedHere = true;
+      claimId = taken.claimId;
+      preparedHint = taken.prepared;
     }
   }
 
-  const captchaResult = await verifyTurnstile(captcha);
+  let captchaResult: Awaited<ReturnType<typeof verifyTurnstile>>;
+  try {
+    captchaResult = await verifyTurnstile(captcha);
+  } catch (error) {
+    console.error(
+      'Turnstile verification threw:',
+      error instanceof Error ? error.name : 'error',
+    );
+    captchaResult = { ok: false, error: 'Капча недоступна' };
+  }
+
   if (!captchaResult.ok) {
-    if (claimedHere && idempotencyKey) {
-      await releasePendingClaim(idempotencyKey);
+    if (claimId && idempotencyKey) {
+      await releasePendingClaim(idempotencyKey, claimId);
     }
     return errorResponse(captchaResult.error, 403);
   }
 
   try {
-    const savedLead = await persistAndNotifyLead({
+    const existingPrepared =
+      preparedHint ||
+      (claimId && idempotencyKey
+        ? await readPreparedPayload(idempotencyKey, claimId)
+        : null);
+    const prepared = await prepareLeadPayload({
       name,
       contact,
       experience,
       selections: safeSelections,
       leadType,
+      existing: existingPrepared,
+    });
+
+    if (claimId && idempotencyKey) {
+      const stored = await storePreparedPayload(
+        idempotencyKey,
+        claimId,
+        prepared,
+      );
+      if (!stored) {
+        return recoverOwnedResult(idempotencyKey);
+      }
+    }
+
+    const savedLead = await commitLead({
+      name,
+      contact,
+      experience,
+      selections: safeSelections,
+      leadType,
+      prepared,
       idempotencyKey: keyed ? idempotencyKey : undefined,
+      claimId: claimId || undefined,
     });
     return NextResponse.json({ success: true, id: savedLead._id });
   } catch (error) {
@@ -313,8 +451,11 @@ export async function createPublicLead(req: Request) {
       if (recovered?.leadId) {
         return replayResponse(recovered.leadId);
       }
-      if (claimedHere) {
-        await releasePendingClaim(idempotencyKey);
+      if (error instanceof LostIdempotencyOwnershipError) {
+        return inProgressResponse();
+      }
+      if (claimId) {
+        await releasePendingClaim(idempotencyKey, claimId);
       }
     }
     throw error;

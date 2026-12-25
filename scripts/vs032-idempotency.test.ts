@@ -14,6 +14,7 @@ let telegramCalls: { text: string }[] = [];
 let groqCalls = 0;
 const usedCaptchaTokens = new Set<string>();
 let turnstileAlwaysOk = false;
+let turnstileMode: 'ok' | 'throw' | 'timeout' | 'bad-json' | 'http-500' = 'ok';
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -27,6 +28,29 @@ function installFetchMock() {
     const url = String(input);
 
     if (url.includes('challenges.cloudflare.com/turnstile')) {
+      if (turnstileMode === 'throw') {
+        throw new TypeError('fetch failed');
+      }
+      if (turnstileMode === 'timeout') {
+        return await new Promise<Response>((_, reject) => {
+          const abort = () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (init?.signal?.aborted) {
+            abort();
+            return;
+          }
+          init?.signal?.addEventListener('abort', abort, { once: true });
+        });
+      }
+      if (turnstileMode === 'bad-json') {
+        return new Response('not-json', { status: 200 });
+      }
+      if (turnstileMode === 'http-500') {
+        return jsonResponse(500, { success: false });
+      }
       const params = new URLSearchParams(String(init?.body || ''));
       const token = params.get('response') || '';
       if (turnstileAlwaysOk) {
@@ -68,6 +92,23 @@ function installFetchMock() {
 
 function assert(condition: unknown, message: string) {
   if (!condition) throw new Error(message);
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs: number,
+  message: string,
+) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await predicate()) return;
+    await sleep(20);
+  }
+  throw new Error(message);
 }
 
 type LeadBody = {
@@ -146,6 +187,8 @@ async function main() {
   const { createPublicLead, createLeadTestHooks } = await import(
     '../src/lib/create-lead'
   );
+  const { readLeadSuccess } = await import('../src/lib/lead-submit-key');
+  const { releasePendingClaim } = await import('../src/lib/lead-idempotency');
   const { POST: publicPOST } = await import('../src/app/api/leads/route');
   const { POST: legacyPOST } = await import('../src/app/api/admin/leads/route');
   const Lead = (await import('../src/models/Lead')).default;
@@ -163,21 +206,53 @@ async function main() {
     groqCalls = 0;
     telegramMode = 'ok';
     turnstileAlwaysOk = false;
+    turnstileMode = 'ok';
     usedCaptchaTokens.clear();
     createLeadTestHooks.beforeSave = undefined;
     createLeadTestHooks.afterSave = undefined;
     await Lead.deleteMany({});
     await LeadIdempotency.deleteMany({});
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await fn();
+      await Promise.race([
+        fn(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`timed out after 25s: ${name}`));
+          }, 25_000);
+        }),
+      ]);
       results.push({ name, ok: true });
       console.log(`PASS ${name}`);
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
       results.push({ name, ok: false, detail });
       console.error(`FAIL ${name}: ${detail}`);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
+
+  await run('readLeadSuccess accepts only Mongo ObjectId values', async () => {
+    assert(
+      readLeadSuccess({ success: true, id: '6b2e56a12d8bbc741cbb8230' }) ===
+        '6b2e56a12d8bbc741cbb8230',
+      'valid object id accepted',
+    );
+    assert(
+      readLeadSuccess({
+        success: true,
+        id: { $oid: '6b2e56a12d8bbc741cbb8230' },
+      }) === '6b2e56a12d8bbc741cbb8230',
+      'extended json object id accepted',
+    );
+    for (const id of [false, {}, 0, '   ', 'not-an-object-id', '6b2e56a12d8bbc741cbb8230 ']) {
+      assert(
+        readLeadSuccess({ success: true, id }) === null,
+        `invalid id rejected: ${JSON.stringify(id)}`,
+      );
+    }
+  });
 
   await run('ordinary booking lead', async () => {
     const body = bookingBody();
@@ -497,6 +572,207 @@ async function main() {
     const json = await readJson(retry);
     assert(retry.status === 200, 'different captcha is not a data conflict');
     assert(json.id === first.id, 'same business data replays');
+  });
+
+  async function backdatePendingClaim(key: string) {
+    await LeadIdempotency.updateOne(
+      { _id: key },
+      { $set: { updatedAt: new Date(Date.now() - 21_000) } },
+      { timestamps: false },
+    );
+  }
+
+  await run('F1 stale owner cannot create a second lead', async () => {
+    const key = randomUUID();
+    const body = bookingBody({ idempotencyKey: key, captcha: `tok-${randomUUID()}` });
+    let releaseA: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let paused = false;
+    createLeadTestHooks.beforeSave = async () => {
+      if (paused) return;
+      paused = true;
+      await gate;
+    };
+
+    const aPromise = createPublicLead(leadRequest(nextIp(), body));
+    try {
+      await waitUntil(() => paused, 5_000, 'stale owner paused before save');
+      await backdatePendingClaim(key);
+      const bRes = await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      );
+      const bJson = await readJson(bRes);
+      assert(bRes.status === 200 && bJson.id, 'takeover owner saved');
+      releaseA();
+      const aRes = await aPromise;
+      const aJson = await readJson(aRes);
+      const cRes = await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      );
+      const cJson = await readJson(cRes);
+      const ids = [aJson.id, bJson.id, cJson.id].filter(Boolean);
+      assert((await Lead.countDocuments()) === 1, 'one lead after stale A/B/C');
+      assert(new Set(ids).size === 1, `stable leadId, got ${ids.join(',')}`);
+      assert(cJson.id === bJson.id, 'retry returns same id');
+      assert(
+        telegramCalls.filter((c) => c.text.includes('НОВА ЗАЯВКА')).length === 1,
+        'one lead telegram after stale race',
+      );
+      assert(
+        telegramCalls.filter((c) => c.text.includes('Асистент CRM')).length === 1,
+        'one agent telegram after stale race',
+      );
+      assert(groqCalls === 1, `AI generated once, got ${groqCalls}`);
+    } finally {
+      releaseA();
+      await aPromise.catch(() => undefined);
+    }
+  });
+
+  await run('F1 takeover owner saves once and stale owner cannot finish', async () => {
+    const key = randomUUID();
+    const body = bookingBody({ idempotencyKey: key, captcha: `tok-${randomUUID()}` });
+    let releaseA: () => void = () => {};
+    let releaseB: () => void = () => {};
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const gateB = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    let pauseCount = 0;
+    createLeadTestHooks.beforeSave = async () => {
+      const pauseIndex = ++pauseCount;
+      if (pauseIndex === 1) await gateA;
+      if (pauseIndex === 2) await gateB;
+    };
+
+    const aPromise = createPublicLead(leadRequest(nextIp(), body));
+    let bPromise: Promise<Response> | null = null;
+    try {
+      await waitUntil(() => pauseCount >= 1, 5_000, 'original owner paused before save');
+      await backdatePendingClaim(key);
+      bPromise = createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      );
+      await waitUntil(() => pauseCount >= 2, 5_000, 'new owner reached save after takeover');
+      const pendingAfterTakeover = await LeadIdempotency.findById(key).lean();
+      releaseA();
+      const aRes = await aPromise;
+      const aJson = await readJson(aRes);
+      assert(aRes.status === 409, `stale owner got ${aRes.status}`);
+      assert(!aJson.success, 'stale owner did not report success');
+      const stillPending = await LeadIdempotency.findById(key).lean();
+      assert(stillPending?.status === 'pending', 'stale owner kept foreign pending');
+      assert(
+        stillPending?.claimId === pendingAfterTakeover?.claimId,
+        'stale owner did not replace new claim',
+      );
+      await releasePendingClaim(key, 'not-the-owner');
+      const afterForeignRelease = await LeadIdempotency.findById(key).lean();
+      assert(afterForeignRelease?.status === 'pending', 'foreign release ignored');
+      releaseB();
+      const bRes = await bPromise;
+      const bJson = await readJson(bRes);
+      assert(bRes.status === 200 && bJson.id, 'new owner saved');
+      const cJson = await readJson(
+        await createPublicLead(
+          leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+        ),
+      );
+      assert(cJson.id === bJson.id, 'retry returns takeover leadId');
+      assert((await Lead.countDocuments()) === 1, 'takeover created one lead');
+      assert(
+        telegramCalls.filter((c) => c.text.includes('НОВА ЗАЯВКА')).length === 1,
+        'takeover sent one lead telegram',
+      );
+      assert(groqCalls === 1, `takeover reused prepared AI, got ${groqCalls}`);
+    } finally {
+      releaseA();
+      releaseB();
+      await aPromise.catch(() => undefined);
+      if (bPromise) await bPromise.catch(() => undefined);
+    }
+  });
+
+  await run('F1 lost response after commit returns original lead', async () => {
+    const body = bookingBody();
+    createLeadTestHooks.afterSave = async () => {
+      throw new Error('lost_after_commit');
+    };
+    let firstId: string | undefined;
+    try {
+      const first = await createPublicLead(leadRequest(nextIp(), body));
+      const json = await readJson(first);
+      firstId = json.id;
+    } catch {
+      // route-level callers convert this to 500; direct call may throw
+    }
+    createLeadTestHooks.afterSave = undefined;
+    const saved = await Lead.findOne({ idempotencyKey: body.idempotencyKey }).lean();
+    assert(saved?._id, 'lead committed before lost response');
+    const retry = await readJson(
+      await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      ),
+    );
+    assert(retry.id === String(saved!._id), 'retry returns committed leadId');
+    if (firstId) assert(firstId === retry.id, 'first response id matches');
+    assert((await Lead.countDocuments()) === 1, 'lost response after commit no duplicate');
+  });
+
+  await run('F2 Turnstile network throw releases own claim', async () => {
+    turnstileMode = 'throw';
+    const body = bookingBody();
+    const first = await publicPOST(leadRequest(nextIp(), body));
+    assert(first.status === 403 || first.status === 500, 'throw is controlled');
+    assert((await Lead.countDocuments()) === 0, 'no lead after turnstile throw');
+    assert(
+      (await LeadIdempotency.countDocuments({ status: 'pending' })) === 0,
+      'no hung reservation after throw',
+    );
+    turnstileMode = 'ok';
+    const retryStarted = Date.now();
+    const retry = await createPublicLead(
+      leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+    );
+    const json = await readJson(retry);
+    assert(retry.status === 200 && json.id, 'retry after throw succeeds');
+    assert(Date.now() - retryStarted < 3000, 'retry did not wait on stale claim');
+    assert((await Lead.countDocuments()) === 1, 'one lead after recovered captcha');
+  });
+
+  await run('F2 Turnstile timeout releases own claim', async () => {
+    process.env.TURNSTILE_TIMEOUT_MS = '60';
+    turnstileMode = 'timeout';
+    const body = quizBody();
+    const first = await publicPOST(leadRequest(nextIp(), body));
+    assert(first.status === 403, `timeout status ${first.status}`);
+    assert((await LeadIdempotency.countDocuments()) === 0, 'timeout left no claim');
+    turnstileMode = 'ok';
+    process.env.TURNSTILE_TIMEOUT_MS = '5000';
+    const retry = await readJson(
+      await createPublicLead(
+        leadRequest(nextIp(), { ...body, captcha: `tok-${randomUUID()}` }),
+      ),
+    );
+    assert(retry.success && retry.id, 'retry after timeout succeeds');
+  });
+
+  await run('F2 invalid Turnstile response releases own claim', async () => {
+    turnstileMode = 'bad-json';
+    const body = bookingBody();
+    const first = await publicPOST(leadRequest(nextIp(), body));
+    assert(first.status === 403, 'invalid turnstile body rejected');
+    assert((await LeadIdempotency.countDocuments()) === 0, 'bad json left no claim');
+    turnstileMode = 'http-500';
+    const second = await publicPOST(
+      leadRequest(nextIp(), bookingBody({ idempotencyKey: randomUUID() })),
+    );
+    assert(second.status === 403, 'turnstile http error rejected');
+    assert((await Lead.countDocuments()) === 0, 'invalid turnstile created no lead');
   });
 
   const failed = results.filter((item) => !item.ok);
