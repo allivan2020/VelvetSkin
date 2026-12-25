@@ -37,6 +37,22 @@ function acceptRequest(id: string, date: string, time: string) {
   });
 }
 
+function patchLeadRequest(id: string, status: string) {
+  return new Request('http://localhost/api/admin/leads', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, status }),
+  });
+}
+
+function postClientRequest(body: Record<string, unknown>) {
+  return new Request('http://localhost/api/admin/clients', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 async function main() {
   const replset = await MongoMemoryReplSet.create({
     replSet: { count: 1, storageEngine: 'wiredTiger' },
@@ -78,7 +94,6 @@ async function main() {
   const AppSettings = (await import('../src/models/AppSettings')).default;
   const connectToDatabase = (await import('../src/lib/mongodb')).default;
   await connectToDatabase();
-  await ClientPhoneLock.syncIndexes();
 
   const results: { name: string; ok: boolean; detail?: string }[] = [];
   const today = localTodayStr();
@@ -440,6 +455,214 @@ async function main() {
     await retryPendingLeadNotifications();
     const afterRetry = await Lead.findById(lead._id).lean();
     assert(afterRetry?.notify?.lead?.status === 'failed', 'closed lead not auto-resent');
+  });
+
+  await run('F1 first accept works on a clean database without index sync', async () => {
+    await mongoose.connection.collection('clientphonelocks').drop().catch(() => undefined);
+    const lead = await createOpenLead({ contact: '+380501230001' });
+    const res = await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    assert(res.status === 200, 'first accept on clean db');
+    const lock = await ClientPhoneLock.findById('+380501230001').lean();
+    assert(lock?._id === '+380501230001', 'lock uses contact as _id');
+    assert((await Client.countDocuments({ phone: '+380501230001' })) === 1, 'one client');
+  });
+
+  await run('F2 accepted lead cannot be reopened or deleted', async () => {
+    const lead = await createOpenLead();
+    await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const client = await Client.findOne({ phone: '+380501112233' });
+    const convertedId = String((await Lead.findById(lead._id).lean())?.convertedClientId);
+
+    for (const status of ['Новий', 'В роботі', 'Відмова']) {
+      const patch = await patchLead(patchLeadRequest(String(lead._id), status));
+      assert(patch.status === 409, `PATCH ${status} blocked`);
+    }
+    const staleDelete = await deleteLead(
+      new Request(`http://localhost/api/admin/leads?id=${lead._id}`, {
+        method: 'DELETE',
+      }),
+    );
+    assert(staleDelete.status === 409, 'stale DELETE blocked');
+
+    const stored = await Lead.findById(lead._id).lean();
+    assert(stored?.status === 'Конвертовано', 'accepted status kept');
+    assert(String(stored?.convertedClientId) === convertedId, 'client link kept');
+    const freshClient = await Client.findById(client!._id);
+    assert(freshClient?.visits.length === 1, 'history not duplicated');
+    assert(freshClient?.nextAppointment === future, 'calendar kept');
+  });
+
+  await run('F2 accept racing reject or delete keeps one outcome', async () => {
+    const rejectLeadDoc = await createOpenLead({ contact: '+380501230002' });
+    const [acceptReject, rejectRes] = await Promise.all([
+      acceptPOST(acceptRequest(String(rejectLeadDoc._id), future, '11:00')),
+      patchLead(patchLeadRequest(String(rejectLeadDoc._id), 'Відмова')),
+    ]);
+    const rejectLead = await Lead.findById(rejectLeadDoc._id).lean();
+    if (acceptReject.status === 200) {
+      assert(rejectRes.status === 409, 'reject lost to accept');
+      assert(rejectLead?.status === 'Конвертовано', 'accept won');
+      assert(rejectLead?.convertedClientId, 'link kept after race');
+    } else {
+      assert(rejectRes.status === 200, 'reject won');
+      assert(rejectLead?.status === 'Відмова', 'lead rejected');
+      assert((await Client.countDocuments({ phone: '+380501230002' })) === 0, 'no client after reject win');
+    }
+
+    const deleteLeadDoc = await createOpenLead({ contact: '+380501230003' });
+    const [acceptDelete, deleteRes] = await Promise.all([
+      acceptPOST(acceptRequest(String(deleteLeadDoc._id), future, '12:00')),
+      deleteLead(
+        new Request(`http://localhost/api/admin/leads?id=${deleteLeadDoc._id}`, {
+          method: 'DELETE',
+        }),
+      ),
+    ]);
+    const deletedLead = await Lead.findById(deleteLeadDoc._id).lean();
+    if (acceptDelete.status === 200) {
+      assert(deleteRes.status === 409, 'delete lost to accept');
+      assert(deletedLead?.status === 'Конвертовано', 'accepted lead survived delete race');
+    } else {
+      assert(deleteRes.status === 200, 'delete won');
+      assert(!deletedLead, 'open lead deleted');
+      assert((await Client.countDocuments({ phone: '+380501230003' })) === 0, 'no client after delete win');
+    }
+  });
+
+  await run('F2 replay after calendar clear does not restore or duplicate', async () => {
+    const lead = await createOpenLead();
+    await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const client = await Client.findOne({ phone: '+380501112233' });
+    const clear = await patchClient(
+      new Request('http://localhost/api/admin/clients', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: String(client!._id),
+          nextAppointment: '',
+          nextAppointmentTime: '',
+        }),
+      }),
+    );
+    assert(clear.status === 200, 'calendar cleared');
+    const replay = await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const body = (await replay.json()) as {
+      alreadyAccepted?: boolean;
+      appointment?: { date?: string; time?: string };
+    };
+    assert(replay.status === 200 && body.alreadyAccepted, 'replay after clear');
+    assert(!body.appointment?.date, 'cleared appointment not restored in response');
+    const fresh = await Client.findById(client!._id);
+    assert(fresh?.nextAppointment === '', 'calendar stays cleared');
+    assert(fresh?.visits.length === 1, 'history stays once');
+  });
+
+  await run('F3 concurrent accept and client POST share one client', async () => {
+    const lead = await createOpenLead({ contact: '+380501230010' });
+    const [acceptRes, postRes] = await Promise.all([
+      acceptPOST(acceptRequest(String(lead._id), future, '10:00')),
+      postClient(
+        postClientRequest({
+          name: 'Олена Тест',
+          phone: '+380501230010',
+          nextAppointment: later,
+          nextAppointmentTime: '16:00',
+        }),
+      ),
+    ]);
+    assert(
+      (acceptRes.status === 200 && postRes.status === 409) ||
+        (acceptRes.status === 409 && (postRes.status === 200 || postRes.status === 201)),
+      `one writer wins, got accept ${acceptRes.status} post ${postRes.status}`,
+    );
+    assert((await Client.countDocuments({ phone: '+380501230010' })) === 1, 'no duplicate client');
+    const client = await Client.findOne({ phone: '+380501230010' });
+    assert(Boolean(client?.nextAppointment), 'one future slot kept');
+    if (acceptRes.status === 409) {
+      const stored = await Lead.findById(lead._id).lean();
+      assert(stored?.status === 'Новий', 'losing accept leaves lead open');
+    }
+  });
+
+  await run('F3 two client POSTs with the same phone do not duplicate', async () => {
+    const [a, b] = await Promise.all([
+      postClient(
+        postClientRequest({
+          name: 'Перший',
+          phone: '+380501230011',
+          nextAppointment: future,
+          nextAppointmentTime: '10:00',
+        }),
+      ),
+      postClient(
+        postClientRequest({
+          name: 'Другий',
+          phone: '+380501230011',
+          nextAppointment: later,
+          nextAppointmentTime: '15:00',
+        }),
+      ),
+    ]);
+    const statuses = [a.status, b.status].sort();
+    assert(
+      (statuses[0] === 200 && statuses[1] === 201) ||
+        (statuses[0] === 201 && statuses[1] === 409),
+      `second POST updates or conflicts, got ${statuses}`,
+    );
+    assert((await Client.countDocuments({ phone: '+380501230011' })) === 1, 'one client after two POSTs');
+  });
+
+  await run('F4 replay does not fall back to a replacement client', async () => {
+    const lead = await createOpenLead({ contact: '+380501230020' });
+    await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const original = await Client.findOne({ phone: '+380501230020' });
+    await Client.findByIdAndDelete(original!._id);
+    await Client.create({
+      name: 'Інша людина',
+      phone: '+380501230020',
+      visits: [],
+      nextAppointment: later,
+      nextAppointmentTime: '18:00',
+    });
+    const replay = await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const body = (await replay.json()) as {
+      alreadyAccepted?: boolean;
+      client?: { _id?: string; name?: string };
+      appointment?: { date?: string; time?: string };
+    };
+    assert(replay.status === 200 && body.alreadyAccepted, 'replay after client replace');
+    assert(!body.client?._id, 'deleted converted client is not replaced');
+    assert(!body.appointment?.date, 'replacement appointment is not reused');
+    const stored = await Lead.findById(lead._id).lean();
+    assert(String(stored?.convertedClientId) === String(original!._id), 'original link kept');
+    const replacement = await Client.findOne({ phone: '+380501230020' });
+    assert(replacement?.name === 'Інша людина', 'replacement client untouched');
+    assert(replacement?.nextAppointment === later, 'replacement calendar untouched');
+  });
+
+  await run('F4 replay after reschedule returns current slot only', async () => {
+    const lead = await createOpenLead();
+    await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const client = await Client.findOne({ phone: '+380501112233' });
+    await patchClient(
+      new Request('http://localhost/api/admin/clients', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: String(client!._id),
+          nextAppointment: later,
+          nextAppointmentTime: '16:00',
+        }),
+      }),
+    );
+    const replay = await acceptPOST(acceptRequest(String(lead._id), future, '10:00'));
+    const body = (await replay.json()) as {
+      alreadyAccepted?: boolean;
+      appointment?: { date?: string; time?: string };
+    };
+    assert(body.alreadyAccepted === true, 'reschedule replay is idempotent');
+    assert(body.appointment?.date === later, 'response uses current date');
+    assert(body.appointment?.time === '16:00', 'response uses current time');
   });
 
   const failed = results.filter((item) => !item.ok);

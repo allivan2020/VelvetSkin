@@ -169,19 +169,27 @@ export default function LeadsTab() {
     setLeads((prev) => prev.filter((l) => l._id !== lead._id));
     setActionModal({ isOpen: false, type: null, lead: null });
 
+    if (data.alreadyAccepted) {
+      toast.success('Заявку вже було прийнято раніше');
+      return;
+    }
+
+    const appointmentDate = data.appointment?.date || '';
+    const appointmentTime = data.appointment?.time || '';
+    if (!appointmentDate || !appointmentTime) {
+      toast.success('Запис збережено в CRM');
+      return;
+    }
+
     try {
       generateAndDownloadICS(
         data.client?.name || lead.name,
         data.client?.phone || phoneStr,
         data.appointment?.service || serviceStr,
-        data.appointment?.date || date,
-        data.appointment?.time || time,
+        appointmentDate,
+        appointmentTime,
       );
-      toast.success(
-        data.alreadyAccepted
-          ? 'Заявку вже було прийнято раніше'
-          : 'Запис збережено в CRM і календар завантажено',
-      );
+      toast.success('Запис збережено в CRM і календар завантажено');
     } catch {
       toast.success('Запис збережено в CRM');
       toast.error('Не вдалося завантажити файл календаря');

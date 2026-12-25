@@ -2,7 +2,6 @@ import mongoose, { type ClientSession } from 'mongoose';
 import connectToDatabase from '@/lib/mongodb';
 import Lead from '@/models/Lead';
 import Client from '@/models/Client';
-import ClientPhoneLock from '@/models/ClientPhoneLock';
 import {
   appointmentValidationError,
   formatSlotUk,
@@ -10,6 +9,7 @@ import {
 } from '@/lib/appointments';
 import { evaluateMonitorAndNotify } from '@/lib/monitor';
 import { sanitizeLeadForAdmin } from '@/lib/lead-notify';
+import { lockPhone } from '@/lib/phone-lock';
 
 const OPEN_LEAD_STATUSES = ['Новий', 'В роботі'];
 
@@ -100,8 +100,7 @@ async function loadIdempotentResult(
     const clientQuery = Client.findById(lead.convertedClientId);
     if (session) clientQuery.session(session);
     client = asPlain(await clientQuery.lean());
-  }
-  if (!client) {
+  } else {
     const phone = leadPhone(lead as { contact?: string });
     const fallbackQuery = Client.findOne({ phone });
     if (session) fallbackQuery.session(session);
@@ -119,14 +118,6 @@ async function loadIdempotentResult(
       service: String(client?.nextAppointmentService || ''),
     },
   };
-}
-
-async function lockPhone(phone: string, session: ClientSession) {
-  await ClientPhoneLock.updateOne(
-    { phone },
-    { $setOnInsert: { phone }, $set: { updatedAt: new Date() } },
-    { upsert: true, session },
-  );
 }
 
 async function acceptLeadInTransaction(
@@ -283,7 +274,6 @@ export async function acceptLead(input: AcceptLeadInput): Promise<AcceptLeadResu
   }
 
   await connectToDatabase();
-  await ClientPhoneLock.syncIndexes();
 
   const session = await mongoose.startSession();
   let result: AcceptLeadResult | undefined;
@@ -324,15 +314,4 @@ export async function acceptLead(input: AcceptLeadInput): Promise<AcceptLeadResu
   }
 
   return result;
-}
-
-export async function findFutureAppointmentConflict(phone: string) {
-  const client = await Client.findOne({ phone }).lean();
-  if (
-    !client ||
-    !isFutureAppointmentSlot(client.nextAppointment, client.nextAppointmentTime)
-  ) {
-    return null;
-  }
-  return client;
 }

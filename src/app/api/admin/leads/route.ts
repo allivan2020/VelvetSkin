@@ -56,13 +56,17 @@ export async function PATCH(req: Request) {
       );
     }
 
-    const updated = await Lead.findByIdAndUpdate(
-      id,
+    const updated = await Lead.findOneAndUpdate(
+      { _id: id, status: { $ne: 'Конвертовано' } },
       { status },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     );
 
-    if (!updated) return errorResponse('Заявку не знайдено', 404);
+    if (!updated) {
+      const existing = await Lead.findById(id).lean();
+      if (!existing) return errorResponse('Заявку не знайдено', 404);
+      return errorResponse('Прийняту заявку не можна змінити.', 409);
+    }
     if (status === 'Відмова') {
       await resolveNotifyIncident(id);
     }
@@ -82,9 +86,16 @@ export async function DELETE(req: Request) {
     const idResult = objectIdSchema.safeParse(searchParams.get('id'));
     if (!idResult.success) return errorResponse('ID обов’язковий', 400);
 
+    const deleted = await Lead.findOneAndDelete({
+      _id: idResult.data,
+      status: { $ne: 'Конвертовано' },
+    });
+    if (!deleted) {
+      const existing = await Lead.findById(idResult.data).lean();
+      if (!existing) return errorResponse('Заявку не знайдено', 404);
+      return errorResponse('Прийняту заявку не можна видалити.', 409);
+    }
     await resolveNotifyIncident(idResult.data);
-    const deleted = await Lead.findByIdAndDelete(idResult.data);
-    if (!deleted) return errorResponse('Заявку не знайдено', 404);
 
     return NextResponse.json({ success: true });
   } catch (e) {

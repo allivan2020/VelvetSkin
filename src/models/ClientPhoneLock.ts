@@ -1,14 +1,16 @@
 import mongoose from 'mongoose';
 
 /**
- * Serializes concurrent client writes for the same phone.
- * Unique index lives on this new collection only — not on Client.phone.
+ * Contact lock for concurrent client writes.
+ * `_id` is the contact string, so MongoDB's built-in `_id` uniqueness
+ * serializes the same phone without a runtime index sync.
  */
 const ClientPhoneLockSchema = new mongoose.Schema(
   {
-    phone: { type: String, required: true, unique: true },
+    _id: { type: String, required: true },
+    touchedAt: { type: Date, default: Date.now },
   },
-  { timestamps: true },
+  { versionKey: false },
 );
 
 export default mongoose.models.ClientPhoneLock ||
