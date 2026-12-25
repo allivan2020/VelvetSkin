@@ -20,6 +20,11 @@ let healthcheckStatus = 200;
 let telegramMode: TelegramMode = 'ok';
 let telegramCalls: { text: string }[] = [];
 let recoverAfter = 0;
+let telegramDelayMs = 0;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -48,6 +53,9 @@ function installFetchMock() {
       const body = JSON.parse(String(init?.body || '{}')) as { text?: string };
       const text = body.text || '';
       telegramCalls.push({ text });
+      if (telegramDelayMs > 0) {
+        await sleep(telegramDelayMs);
+      }
 
       if (telegramMode === 'timeout') {
         const err = new Error('aborted');
@@ -169,6 +177,7 @@ async function main() {
     recordCronStart,
     recordCronFinish,
     pingHealthcheck,
+    ALERT_MAX_FAILS,
   } = await import('../src/lib/monitor');
   const Lead = (await import('../src/models/Lead')).default;
   const AppSettings = (await import('../src/models/AppSettings')).default;
@@ -181,6 +190,7 @@ async function main() {
     telegramCalls = [];
     recoverAfter = 0;
     telegramMode = 'ok';
+    telegramDelayMs = 0;
     healthcheckStatus = 200;
     await Lead.deleteMany({});
     await AppSettings.deleteMany({});
@@ -752,6 +762,250 @@ async function main() {
     assert(
       settings?.monitorLastAlertKey && settings.monitorLastAlertKey !== 'ok',
       'successful retry stored',
+    );
+  });
+
+  await run('R1 manual resend waits for retry_after', async () => {
+    telegramMode = '429-long';
+    const res = await createPublicLead(leadRequest('10.0.0.21'));
+    const body = (await res.json()) as { id?: string };
+    const before = telegramCalls.filter((c) =>
+      c.text.includes('НОВА ЗАЯВКА'),
+    ).length;
+    assert(before === 1, `initial 429 send, got ${before}`);
+    await sleep(5000);
+    telegramCalls = [];
+    const manual = await resendLeadNotifications(String(body.id));
+    assert(manual.lead?.skipped === 'retry_wait', 'manual blocked by retry_after');
+    assert(
+      (manual.lead?.retryWaitMs || 0) > 0,
+      'remaining wait returned',
+    );
+    assert(
+      telegramCalls.filter((c) => c.text.includes('НОВА ЗАЯВКА')).length === 0,
+      'no telegram during retry_after',
+    );
+  });
+
+  await run('R1 manual resend works after retry_after', async () => {
+    const created = await Lead.create({
+      name: 'Wait',
+      contact: '12345',
+      status: 'Новий',
+      notifyLeadText: 'НОВА ЗАЯВКА wait',
+      notifyAgentText: 'Асистент CRM wait',
+      notify: {
+        lead: {
+          ...emptyNotifyPart(),
+          status: 'failed',
+          retryable: true,
+          attempts: 1,
+          lastKind: 'rate_limit',
+          nextRetryAt: new Date(Date.now() - 1000),
+        },
+        agent: { ...emptyNotifyPart(), status: 'sent', sentAt: new Date() },
+      },
+    });
+    telegramCalls = [];
+    telegramMode = 'ok';
+    const manual = await resendLeadNotifications(String(created._id));
+    assert(manual.lead?.ok === true, 'manual allowed after retry_after');
+    const after = await Lead.findById(created._id).lean();
+    assert(after?.notify?.lead?.status === 'sent', 'lead sent after wait');
+  });
+
+  await run('R1 manual resend skips closed lead', async () => {
+    const created = await Lead.create({
+      name: 'Closed',
+      contact: '12345',
+      status: 'Новий',
+      notifyLeadText: 'НОВА ЗАЯВКА closed',
+      notifyAgentText: 'Асистент CRM closed',
+      notify: {
+        lead: {
+          ...emptyNotifyPart(),
+          status: 'failed',
+          retryable: true,
+          attempts: 1,
+        },
+        agent: { ...emptyNotifyPart(), status: 'sent', sentAt: new Date() },
+      },
+    });
+    await resolveNotifyIncident(String(created._id));
+    telegramCalls = [];
+    const manual = await resendLeadNotifications(String(created._id));
+    assert(manual.lead?.skipped === 'resolved', 'closed lead skipped');
+    assert(telegramCalls.length === 0, 'closed lead not sent');
+
+    const processed = await Lead.create({
+      name: 'Processed',
+      contact: '12345',
+      status: 'Конвертовано',
+      notifyLeadText: 'НОВА ЗАЯВКА processed',
+      notifyAgentText: 'Асистент CRM processed',
+      notify: {
+        lead: {
+          ...emptyNotifyPart(),
+          status: 'failed',
+          retryable: true,
+          attempts: 1,
+        },
+        agent: { ...emptyNotifyPart(), status: 'sent', sentAt: new Date() },
+      },
+    });
+    telegramCalls = [];
+    const processedManual = await resendLeadNotifications(String(processed._id));
+    assert(processedManual.lead?.skipped === 'closed', 'processed lead skipped');
+    assert(telegramCalls.length === 0, 'processed lead not sent');
+  });
+
+  await run('R2 max failed alerts stop after limit', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.22'));
+    await res.json();
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+    telegramMode = '500';
+    for (let i = 0; i < ALERT_MAX_FAILS; i++) {
+      await evaluateMonitorAndNotify();
+      await sleep(50);
+    }
+    let settings = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(
+      settings?.monitorAlertFailCount === ALERT_MAX_FAILS,
+      `fail count ${settings?.monitorAlertFailCount}`,
+    );
+    telegramCalls = [];
+    await sleep(50);
+    const blocked = await evaluateMonitorAndNotify();
+    const alerts = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(alerts === 0, `no alert after max fails, got ${alerts}`);
+    assert(blocked.skipped === 'max_fails', 'max fails skip');
+    settings = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(
+      settings?.monitorLastAlertKey === 'ok',
+      'failed alerts still not stored as delivered',
+    );
+  });
+
+  await run('R2 recovery and new incident reset alert retries', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.23'));
+    const body = (await res.json()) as { id?: string };
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'degraded',
+          monitorFingerprint: 'db1|pending|disabled|pending|degraded',
+          monitorAlertFailCount: ALERT_MAX_FAILS,
+          monitorLastAlertAttemptAt: new Date(Date.now() - 1000),
+        },
+      },
+    );
+    await Lead.updateOne(
+      { _id: body.id },
+      {
+        $set: {
+          'notify.lead.status': 'sent',
+          'notify.agent.status': 'sent',
+        },
+      },
+    );
+    telegramMode = 'ok';
+    telegramCalls = [];
+    await evaluateMonitorAndNotify();
+    let settings = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(settings?.monitorAlertFailCount === 0, 'fail count reset on recovery');
+    const recoveries = telegramCalls.filter((c) =>
+      c.text.includes('знову працюють'),
+    ).length;
+    assert(recoveries === 1, `recovery sent, got ${recoveries}`);
+
+    telegramMode = '500';
+    const next = await createPublicLead(leadRequest('10.0.0.24'));
+    await next.json();
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: ALERT_MAX_FAILS,
+          monitorLastAlertAttemptAt: new Date(Date.now() - 1000),
+        },
+      },
+    );
+    telegramMode = 'ok';
+    telegramCalls = [];
+    await evaluateMonitorAndNotify();
+    settings = await AppSettings.findOne({ key: 'default' }).lean();
+    const alerts = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(alerts === 1, `new incident alerted, got ${alerts}`);
+    assert(
+      settings?.monitorLastAlertKey && settings.monitorLastAlertKey !== 'ok',
+      'new incident stored',
+    );
+  });
+
+  await run('R2 stale alert worker cannot overwrite new claim', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.25'));
+    await res.json();
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+    telegramMode = 'ok';
+    telegramDelayMs = 250;
+    const stale = evaluateMonitorAndNotify();
+    for (let i = 0; i < 20; i++) {
+      const current = await AppSettings.findOne({ key: 'default' }).lean();
+      if (current?.monitorAlertClaimId) break;
+      await sleep(10);
+    }
+    await AppSettings.updateOne(
+      { key: 'default' },
+      { $set: { monitorAlertLockUntil: new Date(Date.now() - 1000) } },
+    );
+    telegramDelayMs = 0;
+    telegramCalls = [];
+    const fresh = await evaluateMonitorAndNotify();
+    const afterFresh = await AppSettings.findOne({ key: 'default' }).lean();
+    await stale;
+    const afterStale = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(fresh.alerted === true, 'fresh worker alerted');
+    assert(
+      afterFresh?.monitorLastAlertKey && afterFresh.monitorLastAlertKey !== 'ok',
+      'fresh worker stored delivery',
+    );
+    assert(
+      afterStale?.monitorLastAlertKey === afterFresh?.monitorLastAlertKey,
+      'stale worker kept fresh delivery key',
+    );
+    assert(
+      afterStale?.monitorAlertFailCount === afterFresh?.monitorAlertFailCount,
+      'stale worker kept fail count',
     );
   });
 

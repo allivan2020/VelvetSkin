@@ -40,6 +40,13 @@ export async function POST(req: Request) {
     const confirmRequired = Object.values(results).some(
       (item) => item.skipped === 'confirm_required',
     );
+    const retryWaitMs = Math.max(
+      0,
+      ...Object.values(results).map((item) => item.retryWaitMs || 0),
+    );
+    const retryWait = Object.values(results).some(
+      (item) => item.skipped === 'retry_wait',
+    );
     const skipped = Object.values(results).every(
       (item) => item.skipped === 'already_sent' || item.ok,
     );
@@ -48,8 +55,10 @@ export async function POST(req: Request) {
     );
 
     return NextResponse.json({
-      ok: skipped && !inProgress && !confirmRequired,
+      ok: skipped && !inProgress && !confirmRequired && !retryWait,
       confirmRequired,
+      retryWait,
+      retryWaitMs,
       results,
       lead: updated
         ? sanitizeLeadForAdmin(updated as Record<string, unknown>)

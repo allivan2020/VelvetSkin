@@ -75,15 +75,45 @@ function isLockActive(lockUntil: Date | string | null | undefined, now: Date) {
   return new Date(lockUntil).getTime() > now.getTime();
 }
 
-function openLeadFilter() {
+function openStatusFilter() {
   return {
-    notifyResolvedAt: null,
     $or: [
       { status: { $in: OPEN_LEAD_STATUSES } },
       { status: { $exists: false } },
       { status: null },
     ],
   };
+}
+
+function openLeadFilter() {
+  return {
+    notifyResolvedAt: null,
+    ...openStatusFilter(),
+  };
+}
+
+function isOpenLead(lead: LeadNotifyDoc | null | undefined) {
+  if (!lead || lead.notifyResolvedAt) return false;
+  if (!lead.status) return true;
+  return OPEN_LEAD_STATUSES.includes(lead.status);
+}
+
+function nextRetryReadyFilter(part: NotifyPart, now: Date) {
+  return {
+    $or: [
+      { [`notify.${part}.nextRetryAt`]: null },
+      { [`notify.${part}.nextRetryAt`]: { $exists: false } },
+      { [`notify.${part}.nextRetryAt`]: { $lte: now } },
+    ],
+  };
+}
+
+function retryWaitMs(
+  nextRetryAt: Date | string | null | undefined,
+  now = Date.now(),
+) {
+  if (!nextRetryAt) return 0;
+  return Math.max(0, new Date(nextRetryAt).getTime() - now);
 }
 
 function eligiblePartFilter(part: NotifyPart, now: Date) {
@@ -101,15 +131,7 @@ function eligiblePartFilter(part: NotifyPart, now: Date) {
         [`notify.${part}.attempts`]: { $lt: MAX_AUTO_ATTEMPTS },
       },
     ],
-    $and: [
-      {
-        $or: [
-          { [`notify.${part}.nextRetryAt`]: null },
-          { [`notify.${part}.nextRetryAt`]: { $exists: false } },
-          { [`notify.${part}.nextRetryAt`]: { $lte: now } },
-        ],
-      },
-    ],
+    $and: [nextRetryReadyFilter(part, now)],
   };
 }
 
@@ -153,13 +175,7 @@ function autoClaimFilter(leadId: string, part: NotifyPart, now: Date) {
           },
         ],
       },
-      {
-        $or: [
-          { [`notify.${part}.nextRetryAt`]: null },
-          { [`notify.${part}.nextRetryAt`]: { $exists: false } },
-          { [`notify.${part}.nextRetryAt`]: { $lte: now } },
-        ],
-      },
+      nextRetryReadyFilter(part, now),
       {
         $or: [
           { [`notify.${part}.lockUntil`]: null },
@@ -185,10 +201,16 @@ function manualClaimFilter(
     _id: leadId,
     notifyResolvedAt: null,
     [`notify.${part}.status`]: { $in: allowed },
-    $or: [
-      { [`notify.${part}.lockUntil`]: null },
-      { [`notify.${part}.lockUntil`]: { $exists: false } },
-      { [`notify.${part}.lockUntil`]: { $lte: now } },
+    $and: [
+      openStatusFilter(),
+      nextRetryReadyFilter(part, now),
+      {
+        $or: [
+          { [`notify.${part}.lockUntil`]: null },
+          { [`notify.${part}.lockUntil`]: { $exists: false } },
+          { [`notify.${part}.lockUntil`]: { $lte: now } },
+        ],
+      },
     ],
   };
 }
@@ -287,6 +309,7 @@ export async function deliverLeadPart(
   ok: boolean;
   skipped?: string;
   status?: NotifyStatus;
+  retryWaitMs?: number;
 }> {
   await expireStaleLocks();
 
@@ -297,6 +320,9 @@ export async function deliverLeadPart(
   }
   if (current.notifyResolvedAt) {
     return { ok: false, skipped: 'resolved' };
+  }
+  if (!isOpenLead(current)) {
+    return { ok: false, skipped: 'closed' };
   }
 
   const state = current.notify?.[part];
@@ -309,6 +335,16 @@ export async function deliverLeadPart(
     return { ok: false, skipped: 'in_progress', status: 'sending' };
   }
 
+  const waitMs = retryWaitMs(state.nextRetryAt);
+  if (waitMs > 0) {
+    return {
+      ok: false,
+      skipped: 'retry_wait',
+      status: state.status,
+      retryWaitMs: waitMs,
+    };
+  }
+
   if (mode === 'auto') {
     if (state.status === 'unknown') {
       return { ok: false, skipped: 'uncertain', status: 'unknown' };
@@ -318,12 +354,6 @@ export async function deliverLeadPart(
     }
     if ((state.attempts || 0) >= MAX_AUTO_ATTEMPTS) {
       return { ok: false, skipped: 'max_attempts', status: state.status };
-    }
-    if (
-      state.nextRetryAt &&
-      new Date(state.nextRetryAt).getTime() > Date.now()
-    ) {
-      return { ok: false, skipped: 'retry_wait', status: state.status };
     }
   }
 
@@ -343,9 +373,25 @@ export async function deliverLeadPart(
   );
   if (!claimed) {
     const latest = (await Lead.findById(leadId).lean()) as LeadNotifyDoc | null;
-    const latestStatus = latest?.notify?.[part]?.status;
+    const latestState = latest?.notify?.[part];
+    const latestStatus = latestState?.status;
+    if (latest?.notifyResolvedAt) {
+      return { ok: false, skipped: 'resolved' };
+    }
+    if (latest && !isOpenLead(latest)) {
+      return { ok: false, skipped: 'closed' };
+    }
     if (latestStatus === 'sent') {
       return { ok: true, skipped: 'already_sent', status: 'sent' };
+    }
+    const latestWaitMs = retryWaitMs(latestState?.nextRetryAt);
+    if (latestWaitMs > 0) {
+      return {
+        ok: false,
+        skipped: 'retry_wait',
+        status: latestStatus,
+        retryWaitMs: latestWaitMs,
+      };
     }
     return { ok: false, skipped: 'in_progress', status: latestStatus };
   }

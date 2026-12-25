@@ -11,7 +11,7 @@ const DELIVERY_GRACE_MS = 2 * 60 * 1000;
 const ALERT_LOCK_MS = 30_000;
 const ALERT_COOLDOWN_MS =
   Number(process.env.MONITOR_ALERT_COOLDOWN_MS) || 15 * 60 * 1000;
-const ALERT_MAX_FAILS = 5;
+export const ALERT_MAX_FAILS = 5;
 
 export type CronHealth =
   | 'ok'
@@ -327,6 +327,17 @@ async function releaseAlertLock(claimId: string) {
   );
 }
 
+async function saveOwnedAlertState(
+  claimId: string,
+  patch: Record<string, unknown>,
+) {
+  const result = await AppSettings.updateOne(
+    { key: 'default', monitorAlertClaimId: claimId },
+    { $set: patch },
+  );
+  return result.matchedCount === 1;
+}
+
 export async function evaluateMonitorAndNotify() {
   const snapshot = await getHealthSnapshot();
   const fingerprint = fingerprintOf(snapshot);
@@ -345,69 +356,152 @@ export async function evaluateMonitorAndNotify() {
       : 0;
     const inCooldown =
       lastAttemptAt > 0 && now - lastAttemptAt < ALERT_COOLDOWN_MS;
-    const failCount = settings.monitorAlertFailCount || 0;
+    let failCount = settings.monitorAlertFailCount || 0;
+    const justRecovered = snapshot.ok && previous !== 'ok';
+    const newIncident = !snapshot.ok && fingerprint !== previous;
 
-    settings.monitorState = snapshot.ok ? 'ok' : 'degraded';
-    settings.monitorFingerprint = fingerprint;
-    settings.monitorChangedAt = new Date();
+    if (justRecovered || newIncident) {
+      failCount = 0;
+    }
+
+    const basePatch = {
+      monitorState: snapshot.ok ? 'ok' : 'degraded',
+      monitorFingerprint: fingerprint,
+      monitorChangedAt: new Date(),
+      monitorAlertFailCount: failCount,
+    };
 
     if (fingerprint === lastDelivered) {
-      await settings.save();
-      return { snapshot, changed: fingerprint !== previous, alerted: false };
+      const saved = await saveOwnedAlertState(claimId, basePatch);
+      return {
+        snapshot,
+        changed: fingerprint !== previous,
+        alerted: false,
+        skipped: saved ? undefined : 'stale_claim',
+      };
     }
 
     const degraded = !snapshot.ok;
-    const recovered = snapshot.ok && lastDelivered !== 'ok';
+    const shouldRecover = snapshot.ok && lastDelivered !== 'ok';
     let alerted = false;
 
-    if ((degraded || recovered) && inCooldown && failCount > 0) {
-      await settings.save();
-      return { snapshot, changed: fingerprint !== previous, alerted: false };
+    if ((degraded || shouldRecover) && failCount >= ALERT_MAX_FAILS) {
+      const saved = await saveOwnedAlertState(claimId, basePatch);
+      return {
+        snapshot,
+        changed: fingerprint !== previous,
+        alerted: false,
+        skipped: saved ? 'max_fails' : 'stale_claim',
+      };
     }
 
-    if (failCount >= ALERT_MAX_FAILS && inCooldown) {
-      await settings.save();
-      return { snapshot, changed: fingerprint !== previous, alerted: false };
+    if ((degraded || shouldRecover) && inCooldown && failCount > 0) {
+      const saved = await saveOwnedAlertState(claimId, basePatch);
+      return {
+        snapshot,
+        changed: fingerprint !== previous,
+        alerted: false,
+        skipped: saved ? 'cooldown' : 'stale_claim',
+      };
     }
 
     if (degraded) {
-      settings.monitorLastAlertAttemptAt = new Date();
+      const attemptAt = new Date();
+      const ownedAttempt = await saveOwnedAlertState(claimId, {
+        ...basePatch,
+        monitorLastAlertAttemptAt: attemptAt,
+      });
+      if (!ownedAttempt) {
+        return {
+          snapshot,
+          changed: fingerprint !== previous,
+          alerted: false,
+          skipped: 'stale_claim',
+        };
+      }
+
       const tg = await notifyTelegram(
         'VelvetSkin: збій сповіщень або cron. Перевірте CRM і /api/health.',
         { channel: 'monitor_alert' },
       );
       alerted = tg.ok;
-      if (tg.ok) {
-        settings.monitorLastAlertKey = fingerprint;
-        settings.monitorLastAlertAt = new Date();
-        settings.monitorAlertFailCount = 0;
-      } else {
-        settings.monitorAlertFailCount = failCount + 1;
-      }
+      const saved = await saveOwnedAlertState(claimId, {
+        ...basePatch,
+        monitorLastAlertAttemptAt: attemptAt,
+        ...(tg.ok
+          ? {
+              monitorLastAlertKey: fingerprint,
+              monitorLastAlertAt: new Date(),
+              monitorAlertFailCount: 0,
+            }
+          : { monitorAlertFailCount: failCount + 1 }),
+      });
       logTelegramEvent(tg.ok ? 'alert_ok' : 'alert_fail', {
         channel: 'monitor_alert',
         fingerprint,
       });
-    } else if (recovered) {
-      settings.monitorLastAlertAttemptAt = new Date();
+      if (!saved) {
+        return {
+          snapshot,
+          changed: fingerprint !== previous,
+          alerted: false,
+          skipped: 'stale_claim',
+        };
+      }
+    } else if (shouldRecover) {
+      const attemptAt = new Date();
+      const ownedAttempt = await saveOwnedAlertState(claimId, {
+        ...basePatch,
+        monitorLastAlertAttemptAt: attemptAt,
+      });
+      if (!ownedAttempt) {
+        return {
+          snapshot,
+          changed: fingerprint !== previous,
+          alerted: false,
+          skipped: 'stale_claim',
+        };
+      }
+
       const tg = await notifyTelegram(
         'VelvetSkin: сповіщення і cron знову працюють.',
         { channel: 'monitor_recovery' },
       );
       alerted = tg.ok;
-      if (tg.ok) {
-        settings.monitorLastAlertKey = 'ok';
-        settings.monitorLastAlertAt = new Date();
-        settings.monitorAlertFailCount = 0;
-      } else {
-        settings.monitorAlertFailCount = failCount + 1;
-      }
+      const saved = await saveOwnedAlertState(claimId, {
+        ...basePatch,
+        monitorLastAlertAttemptAt: attemptAt,
+        ...(tg.ok
+          ? {
+              monitorLastAlertKey: 'ok',
+              monitorLastAlertAt: new Date(),
+              monitorAlertFailCount: 0,
+            }
+          : { monitorAlertFailCount: failCount + 1 }),
+      });
       logTelegramEvent(tg.ok ? 'recovered' : 'recovery_fail', {
         channel: 'monitor_recovery',
       });
+      if (!saved) {
+        return {
+          snapshot,
+          changed: fingerprint !== previous,
+          alerted: false,
+          skipped: 'stale_claim',
+        };
+      }
+    } else {
+      const saved = await saveOwnedAlertState(claimId, basePatch);
+      if (!saved) {
+        return {
+          snapshot,
+          changed: fingerprint !== previous,
+          alerted: false,
+          skipped: 'stale_claim',
+        };
+      }
     }
 
-    await settings.save();
     return { snapshot, changed: fingerprint !== previous, alerted };
   } finally {
     await releaseAlertLock(claimId);

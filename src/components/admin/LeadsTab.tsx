@@ -12,6 +12,7 @@ type NotifyStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
 interface NotifyPartState {
   status?: NotifyStatus;
   lastKind?: string;
+  nextRetryAt?: string | null;
 }
 
 interface Lead {
@@ -55,6 +56,22 @@ function leadHasUnknown(lead: Lead): boolean {
   );
 }
 
+function nextRetryWaitMs(lead: Lead, now = Date.now()): number {
+  const times = [lead.notify?.lead, lead.notify?.agent]
+    .filter((part) => part?.status && part.status !== 'sent' && part.nextRetryAt)
+    .map((part) => new Date(part!.nextRetryAt as string).getTime() - now);
+  return Math.max(0, ...times, 0);
+}
+
+function formatRetryWait(waitMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(waitMs / 1000));
+  if (totalSec < 60) {
+    return `Повторна відправка буде доступна через ${totalSec} с.`;
+  }
+  const minutes = Math.ceil(totalSec / 60);
+  return `Повторна відправка буде доступна через ${minutes} хв.`;
+}
+
 export default function LeadsTab() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
@@ -62,6 +79,7 @@ export default function LeadsTab() {
   const [confirmUnknownLead, setConfirmUnknownLead] = useState<Lead | null>(
     null,
   );
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [actionModal, setActionModal] = useState<{
     isOpen: boolean;
@@ -105,6 +123,11 @@ export default function LeadsTab() {
       isMounted = false;
     };
   }, [fetchLeads]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const handleAccept = async (date: string, time: string) => {
     const lead = actionModal.lead;
@@ -156,6 +179,11 @@ export default function LeadsTab() {
       setConfirmUnknownLead(lead);
       return;
     }
+    const waitMs = nextRetryWaitMs(lead);
+    if (waitMs > 0) {
+      toast.error(formatRetryWait(waitMs));
+      return;
+    }
     setResendingId(lead._id);
     try {
       const res = await fetch('/api/admin/leads/notify', {
@@ -170,7 +198,14 @@ export default function LeadsTab() {
       if (!res.ok) throw new Error();
       const data = (await res.json()) as {
         lead?: Lead;
+        retryWait?: boolean;
+        retryWaitMs?: number;
       };
+      if (data.retryWait) {
+        toast.error(formatRetryWait(data.retryWaitMs || 1000));
+        await fetchLeads();
+        return;
+      }
       const stillProblem = data.lead ? leadNotifyProblem(data.lead) : true;
       if (stillProblem) {
         toast.error('Частина повідомлень досі не доставлена');
@@ -347,11 +382,19 @@ export default function LeadsTab() {
                         Перевірте Telegram перед повторною відправкою.
                       </p>
                     ) : null}
+                    {nextRetryWaitMs(lead, nowMs) > 0 ? (
+                      <p className="text-[11px] text-amber-800 mt-1">
+                        {formatRetryWait(nextRetryWaitMs(lead, nowMs))}
+                      </p>
+                    ) : null}
                     <div className="mt-2 flex flex-wrap gap-3">
                       <button
                         type="button"
                         onClick={() => handleResend(lead)}
-                        disabled={resendingId === lead._id}
+                        disabled={
+                          resendingId === lead._id ||
+                          nextRetryWaitMs(lead, nowMs) > 0
+                        }
                         className="text-xs font-bold text-amber-900 underline disabled:opacity-60"
                       >
                         {resendingId === lead._id
