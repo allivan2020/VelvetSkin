@@ -7,6 +7,14 @@ import AcceptLeadModal from './AcceptLeadModal';
 import { format } from 'date-fns';
 import { generateAndDownloadICS } from '@/lib/ics';
 
+type NotifyStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
+
+interface NotifyPartState {
+  status?: NotifyStatus;
+  lastKind?: string;
+  nextRetryAt?: string | null;
+}
+
 interface Lead {
   _id: string;
   name: string;
@@ -18,11 +26,60 @@ interface Lead {
   status: string;
   createdAt: string;
   aiSummary?: string;
+  notify?: {
+    lead?: NotifyPartState;
+    agent?: NotifyPartState;
+  };
+  notifyResolvedAt?: string | null;
+}
+
+function notifyLabel(status?: NotifyStatus): string {
+  if (status === 'sent') return 'надіслано';
+  if (status === 'pending' || status === 'sending') return 'надсилається';
+  if (status === 'unknown') return 'результат невідомий';
+  if (status === 'failed') return 'не доставлено';
+  return '';
+}
+
+function leadNotifyProblem(lead: Lead): boolean {
+  if (lead.notifyResolvedAt) return false;
+  const leadStatus = lead.notify?.lead?.status;
+  const agentStatus = lead.notify?.agent?.status;
+  if (!leadStatus && !agentStatus) return false;
+  return leadStatus !== 'sent' || agentStatus !== 'sent';
+}
+
+function leadHasUnknown(lead: Lead): boolean {
+  return (
+    lead.notify?.lead?.status === 'unknown' ||
+    lead.notify?.agent?.status === 'unknown'
+  );
+}
+
+function nextRetryWaitMs(lead: Lead, now = Date.now()): number {
+  const times = [lead.notify?.lead, lead.notify?.agent]
+    .filter((part) => part?.status && part.status !== 'sent' && part.nextRetryAt)
+    .map((part) => new Date(part!.nextRetryAt as string).getTime() - now);
+  return Math.max(0, ...times, 0);
+}
+
+function formatRetryWait(waitMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(waitMs / 1000));
+  if (totalSec < 60) {
+    return `Повторна відправка буде доступна через ${totalSec} с.`;
+  }
+  const minutes = Math.ceil(totalSec / 60);
+  return `Повторна відправка буде доступна через ${minutes} хв.`;
 }
 
 export default function LeadsTab() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
+  const [resendingId, setResendingId] = useState<string | null>(null);
+  const [confirmUnknownLead, setConfirmUnknownLead] = useState<Lead | null>(
+    null,
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [actionModal, setActionModal] = useState<{
     isOpen: boolean;
@@ -67,6 +124,11 @@ export default function LeadsTab() {
     };
   }, [fetchLeads]);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const handleAccept = async (date: string, time: string) => {
     const lead = actionModal.lead;
     if (!lead) return;
@@ -108,6 +170,68 @@ export default function LeadsTab() {
       fetchLeads();
     } finally {
       setActionModal({ isOpen: false, type: null, lead: null });
+    }
+  };
+
+  const handleResend = async (lead: Lead, confirmDuplicateRisk = false) => {
+    if (resendingId) return;
+    if (leadHasUnknown(lead) && !confirmDuplicateRisk) {
+      setConfirmUnknownLead(lead);
+      return;
+    }
+    const waitMs = nextRetryWaitMs(lead);
+    if (waitMs > 0) {
+      toast.error(formatRetryWait(waitMs));
+      return;
+    }
+    setResendingId(lead._id);
+    try {
+      const res = await fetch('/api/admin/leads/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: lead._id,
+          action: 'resend',
+          confirmDuplicateRisk,
+        }),
+      });
+      if (!res.ok) throw new Error();
+      const data = (await res.json()) as {
+        lead?: Lead;
+        retryWait?: boolean;
+        retryWaitMs?: number;
+      };
+      if (data.retryWait) {
+        toast.error(formatRetryWait(data.retryWaitMs || 1000));
+        await fetchLeads();
+        return;
+      }
+      const stillProblem = data.lead ? leadNotifyProblem(data.lead) : true;
+      if (stillProblem) {
+        toast.error('Частина повідомлень досі не доставлена');
+      } else {
+        toast.success('Недоставлені повідомлення надіслано');
+      }
+      await fetchLeads();
+    } catch {
+      toast.error('Не вдалося повторити відправку');
+    } finally {
+      setResendingId(null);
+    }
+  };
+
+  const handleResolveIncident = async (lead: Lead) => {
+    try {
+      const res = await fetch('/api/admin/leads/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: lead._id, action: 'resolve' }),
+      });
+      if (!res.ok) throw new Error();
+      toast.success('Проблему доставки закрито');
+      await fetchLeads();
+    } catch {
+      toast.error('Не вдалося закрити проблему доставки');
     }
   };
 
@@ -157,6 +281,20 @@ export default function LeadsTab() {
         isDanger={true}
         onCancel={closeModal}
         onConfirm={handleDelete}
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(confirmUnknownLead)}
+        title="Повторити невідому доставку"
+        message="Результат попередньої відправки невідомий. Повтор може створити дубль у Telegram. Підтвердіть, що перевірили чат і приймаєте цей ризик."
+        confirmText="Так, повторити"
+        isDanger={true}
+        onCancel={() => setConfirmUnknownLead(null)}
+        onConfirm={() => {
+          const lead = confirmUnknownLead;
+          setConfirmUnknownLead(null);
+          if (lead) void handleResend(lead, true);
+        }}
       />
 
       {/* Новая модалка ТОЛЬКО для принятия */}
@@ -227,6 +365,52 @@ export default function LeadsTab() {
                     </p>
                   )}
                 </div>
+
+                {leadNotifyProblem(lead) && (
+                  <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wide text-amber-800">
+                      Telegram
+                    </p>
+                    <p className="text-xs text-amber-900 mt-1">
+                      Заявка: {notifyLabel(lead.notify?.lead?.status) || '—'}
+                      {' · '}
+                      Асистент: {notifyLabel(lead.notify?.agent?.status) || '—'}
+                    </p>
+                    {lead.notify?.lead?.status === 'unknown' ||
+                    lead.notify?.agent?.status === 'unknown' ? (
+                      <p className="text-[11px] text-amber-800 mt-1">
+                        Перевірте Telegram перед повторною відправкою.
+                      </p>
+                    ) : null}
+                    {nextRetryWaitMs(lead, nowMs) > 0 ? (
+                      <p className="text-[11px] text-amber-800 mt-1">
+                        {formatRetryWait(nextRetryWaitMs(lead, nowMs))}
+                      </p>
+                    ) : null}
+                    <div className="mt-2 flex flex-wrap gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleResend(lead)}
+                        disabled={
+                          resendingId === lead._id ||
+                          nextRetryWaitMs(lead, nowMs) > 0
+                        }
+                        className="text-xs font-bold text-amber-900 underline disabled:opacity-60"
+                      >
+                        {resendingId === lead._id
+                          ? 'Надсилання...'
+                          : 'Повторити недоставлене'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveIncident(lead)}
+                        className="text-xs font-bold text-amber-900 underline"
+                      >
+                        Закрити без повторної відправки
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* БЛОК ІІ-Аналітики */}
                 {lead.aiSummary && (

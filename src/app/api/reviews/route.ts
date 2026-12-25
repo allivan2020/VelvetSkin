@@ -55,7 +55,7 @@ export async function POST(req: Request) {
     ].join('\n');
 
     // Must await on Vercel — void fire-and-forget is dropped when the isolate freezes.
-    const tg = await notifyTelegram(message);
+    const tg = await notifyTelegram(message, { channel: 'review' });
     if (!tg.ok) {
       console.error(
         `[Telegram] Review ${String(newReview._id)} saved but notify failed:`,
