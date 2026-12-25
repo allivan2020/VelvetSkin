@@ -103,6 +103,8 @@
     "loading": "Loading reviews...",
     "emptyTitle": "No reviews yet.",
     "emptySubtitle": "Be the first to share your experience!",
+    "errorTitle": "Reviews could not be loaded. Please try again.",
+    "retry": "Try again",
     "sourceDefault": "Website",
     "prev": "Prev",
     "next": "Next",

@@ -5,6 +5,10 @@ import { errorResponse } from '@/lib/api-helpers';
 import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
+import {
+  isMongoUnavailableError,
+  MONGO_UNAVAILABLE_MESSAGE,
+} from '@/lib/mongo-unavailable';
 
 export async function GET() {
   try {
@@ -35,6 +39,9 @@ export async function POST(req: Request) {
   try {
     return await createPublicLead(req);
   } catch (e) {
+    if (isMongoUnavailableError(e)) {
+      return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
+    }
     return errorResponse('Внутрішня помилка сервера при створенні', 500, e);
   }
 }

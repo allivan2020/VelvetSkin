@@ -21,50 +21,50 @@ interface ReviewType {
 
 const Reviews = ({
   initialReviews = [],
+  initialStatus = 'ready',
 }: {
   initialReviews?: ApprovedReview[];
+  initialStatus?: 'ready' | 'error';
 }) => {
   const t = useTranslations('Reviews');
 
   const [reviews, setReviews] = useState<ReviewType[]>(initialReviews);
-  const [isLoading, setIsLoading] = useState(initialReviews.length === 0);
+  const [loadState, setLoadState] = useState<
+    'loading' | 'ready' | 'error'
+  >(initialStatus === 'error' ? 'error' : 'ready');
   const [activeIndex, setActiveIndex] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [formData, setFormData] = useState({ name: '', text: '' });
   const [isSubmitted, setIsSubmitted] = useState(false);
 
-  useEffect(() => {
-    if (initialReviews.length > 0) return;
-
-    let cancelled = false;
-    const fetchApprovedReviews = async () => {
-      try {
-        const response = await fetch('/api/reviews');
-        if (response.ok) {
-          const data = await response.json();
-          if (!cancelled) {
-            setReviews(
-              (data as ReviewType[]).map((review) => ({
-                ...review,
-                formattedDate:
-                  review.formattedDate ||
-                  formatReviewDateUTC(review.createdAt),
-              })),
-            );
-          }
-        }
-      } catch (error) {
-        console.error('Error loading reviews', error);
-      } finally {
-        if (!cancelled) setIsLoading(false);
+  const loadReviews = async () => {
+    setLoadState('loading');
+    try {
+      const response = await fetch('/api/reviews', { cache: 'no-store' });
+      if (!response.ok) {
+        setLoadState('error');
+        return;
       }
-    };
-    fetchApprovedReviews();
-    return () => {
-      cancelled = true;
-    };
-  }, [initialReviews.length]);
+      const data = await response.json();
+      if (!Array.isArray(data)) {
+        setLoadState('error');
+        return;
+      }
+      setReviews(
+        (data as ReviewType[]).map((review) => ({
+          ...review,
+          formattedDate:
+            review.formattedDate || formatReviewDateUTC(review.createdAt),
+        })),
+      );
+      setActiveIndex(0);
+      setLoadState('ready');
+    } catch (error) {
+      console.error('Error loading reviews', error);
+      setLoadState('error');
+    }
+  };
 
   useEffect(() => {
     if (!isModalOpen) return;
@@ -129,11 +129,26 @@ const Reviews = ({
         </header>
 
         <div className="relative h-[400px] w-full max-w-5xl mx-auto flex justify-center items-center touch-pan-y mb-10">
-          {isLoading ? (
+          {loadState === 'loading' ? (
             <div className="flex items-center justify-center w-full h-full">
               <p className="font-poppins text-brand-bronze animate-pulse uppercase tracking-[0.25em] text-[10px] font-medium">
                 {t('loading')}
               </p>
+            </div>
+          ) : loadState === 'error' ? (
+            <div className="text-center">
+              <p className="font-cormorant text-2xl text-brand-muted italic mb-4">
+                {t('errorTitle')}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadReviews();
+                }}
+                className="glass px-9 py-3.5 font-poppins text-[11px] uppercase tracking-[0.22em] text-brand-ink font-medium rounded-full hover:bg-white/80 transition-all"
+              >
+                {t('retry')}
+              </button>
             </div>
           ) : reviews.length === 0 ? (
             <div className="text-center">
