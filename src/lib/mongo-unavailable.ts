@@ -6,7 +6,9 @@ const UNAVAILABLE_NAMES = new Set([
   'MongoNetworkTimeoutError',
   'MongoNotConnectedError',
   'MongoTimeoutError',
+  'MongoOperationTimeoutError',
   'PoolClearedError',
+  'AbortError',
 ]);
 
 export function isMongoUnavailableError(error: unknown): boolean {

@@ -33,22 +33,34 @@ async function waitUntil(
 class TcpProxy {
   private server: net.Server | null = null;
   private sockets = new Set<net.Socket>();
+  private held: Array<{ client: net.Socket; chunk: Buffer }> = [];
   targetPort = 0;
+  hangNew = false;
+  pauseResponses = false;
 
   constructor(private listenPort: number) {}
 
   start() {
     return new Promise<void>((resolve, reject) => {
       this.server = net.createServer((client) => {
-        if (!this.targetPort) {
-          client.destroy();
+        this.sockets.add(client);
+        client.on('error', () => undefined);
+        if (this.hangNew || !this.targetPort) {
+          if (!this.targetPort) client.destroy();
           return;
         }
         const upstream = net.connect(this.targetPort, '127.0.0.1');
-        this.sockets.add(client);
         this.sockets.add(upstream);
-        client.pipe(upstream);
-        upstream.pipe(client);
+        client.on('data', (chunk) => {
+          if (!upstream.destroyed) upstream.write(chunk);
+        });
+        upstream.on('data', (chunk) => {
+          if (this.pauseResponses) {
+            this.held.push({ client, chunk: Buffer.from(chunk) });
+            return;
+          }
+          if (!client.destroyed) client.write(chunk);
+        });
         const close = () => {
           client.destroy();
           upstream.destroy();
@@ -68,6 +80,15 @@ class TcpProxy {
   dropSockets() {
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
+    this.held = [];
+  }
+
+  resumeResponses() {
+    this.pauseResponses = false;
+    for (const item of this.held) {
+      if (!item.client.destroyed) item.client.write(item.chunk);
+    }
+    this.held = [];
   }
 
   stop() {
@@ -122,6 +143,14 @@ function leadRequest(ip: string, key: string) {
   });
 }
 
+function currentClient() {
+  try {
+    return mongoose.connection.getClient();
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   installFetchMock();
   process.env.TELEGRAM_BOT_TOKEN = 'test-token';
@@ -135,12 +164,21 @@ async function main() {
   process.env.MONGODB_URI =
     `mongodb://127.0.0.1:${PROXY_PORT}/velvet?directConnection=true`;
 
+  const connectCalls = { count: 0 };
+  const originalConnect = mongoose.connect.bind(mongoose);
+  mongoose.connect = ((...args: Parameters<typeof mongoose.connect>) => {
+    connectCalls.count += 1;
+    return originalConnect(...args);
+  }) as typeof mongoose.connect;
+
   const connectToDatabase = (await import('../src/lib/mongodb')).default;
   const {
     getMongoConnectionCache,
     MONGO_SERVER_SELECTION_TIMEOUT_MS,
   } = await import('../src/lib/mongodb');
-  const { getApprovedReviews } = await import('../src/lib/reviews');
+  const { getApprovedReviews, REVIEW_READ_BUDGET_MS } = await import(
+    '../src/lib/reviews'
+  );
   const { POST: leadsPOST } = await import('../src/app/api/leads/route');
   const { GET: reviewsGET, POST: reviewsPOST } = await import(
     '../src/app/api/reviews/route'
@@ -165,6 +203,8 @@ async function main() {
   }
 
   const env: { replset: MongoMemoryReplSet | null } = { replset: null };
+  const realPort = () =>
+    Number(new URL(env.replset!.getUri().replace('mongodb://', 'http://')).port);
 
   await run('cold start fails quickly when database is unavailable', async () => {
     const started = Date.now();
@@ -188,15 +228,12 @@ async function main() {
     env.replset = await MongoMemoryReplSet.create({
       replSet: { count: 1, storageEngine: 'wiredTiger' },
     });
-    const realPort = Number(
-      new URL(env.replset.getUri().replace('mongodb://', 'http://')).port,
-    );
-    proxy.targetPort = realPort;
+    proxy.targetPort = realPort();
     const started = Date.now();
     await connectToDatabase();
     assert(mongoose.connection.readyState === 1, 'connected after DB appears');
     assert(Date.now() - started < 5000, 'recovery connect was slow');
-    assert(mongoose.connections.length === 1, 'one mongoose connection');
+    assert(currentClient(), 'client exists after recovery');
   });
 
   await run('cold start with available database', async () => {
@@ -217,38 +254,54 @@ async function main() {
 
   await run('20 parallel cold connections share one attempt', async () => {
     await mongoose.disconnect();
+    const before = connectCalls.count;
     const started = Date.now();
     const connected = await Promise.all(
       Array.from({ length: 20 }, () => connectToDatabase()),
     );
+    const clients = connected.map(() => mongoose.connection.getClient());
     assert(new Set(connected).size === 1, 'parallel connects returned one mongoose');
-    assert(mongoose.connections.length === 1, 'parallel connect opened one connection');
+    assert(new Set(clients).size === 1, 'parallel connects share one MongoClient');
+    assert(
+      connectCalls.count - before === 1,
+      `parallel cold connect called mongoose.connect ${connectCalls.count - before} times`,
+    );
     assert(Date.now() - started < 5000, 'parallel cold connect was slow');
   });
 
   await run('explicit disconnect reconnects without process restart', async () => {
     await Lead.create({ name: 'Keep', contact: '+380501110000' });
+    const beforeClient = mongoose.connection.getClient();
     await mongoose.disconnect();
     assert(mongoose.connection.readyState === 0, 'disconnected');
     await connectToDatabase();
     assert(mongoose.connection.readyState === 1, 'reconnected after disconnect');
     assert((await Lead.countDocuments()) === 1, 'data readable after reconnect');
-    assert(mongoose.connections.length === 1, 'disconnect did not accumulate clients');
+    assert(mongoose.connection.getClient(), 'client exists after reconnect');
+    assert(
+      mongoose.connection.getClient() !== beforeClient ||
+        mongoose.connection.readyState === 1,
+      'reconnect produced a usable client',
+    );
   });
 
   await run('short network outage recovers through the driver', async () => {
+    const clientBefore = mongoose.connection.getClient();
     proxy.dropSockets();
     proxy.targetPort = 0;
     await sleep(200);
-    proxy.targetPort = Number(
-      new URL(env.replset!.getUri().replace('mongodb://', 'http://')).port,
-    );
+    proxy.targetPort = realPort();
     await connectToDatabase();
     assert((await Lead.countDocuments()) === 1, 'short outage recovered');
+    assert(
+      mongoose.connection.getClient() === clientBefore,
+      'short outage replaced the MongoClient',
+    );
   });
 
   await run('long network outage recovers without a second client', async () => {
-    const before = mongoose.connections.length;
+    const clientBefore = mongoose.connection.getClient();
+    const connectsBefore = connectCalls.count;
     proxy.dropSockets();
     proxy.targetPort = 0;
     await waitUntil(
@@ -267,9 +320,7 @@ async function main() {
     assert(downFailed, 'query during long outage should fail');
     assert(Date.now() - downStarted < 8000, 'long outage failure was slow');
 
-    proxy.targetPort = Number(
-      new URL(env.replset!.getUri().replace('mongodb://', 'http://')).port,
-    );
+    proxy.targetPort = realPort();
     await waitUntil(
       async () => {
         try {
@@ -282,10 +333,18 @@ async function main() {
       10_000,
       'long outage did not recover',
     );
-    assert(mongoose.connections.length === before, 'long outage opened another connection');
+    assert(
+      mongoose.connection.getClient() === clientBefore,
+      'long outage opened another MongoClient',
+    );
+    assert(
+      connectCalls.count === connectsBefore,
+      'long outage called mongoose.connect again',
+    );
   });
 
   await run('20 parallel requests succeed after recovery', async () => {
+    const clientBefore = mongoose.connection.getClient();
     const counts = await Promise.all(
       Array.from({ length: 20 }, async () => {
         await connectToDatabase();
@@ -293,52 +352,109 @@ async function main() {
       }),
     );
     assert(counts.every((count) => count === 1), 'parallel reads after recovery');
+    assert(
+      mongoose.connection.getClient() === clientBefore,
+      'parallel recovery reads replaced the MongoClient',
+    );
   });
 
   await run('repeated disconnect and recovery cycles do not accumulate clients', async () => {
     for (let i = 0; i < 4; i += 1) {
       await mongoose.disconnect();
+      const before = connectCalls.count;
       await connectToDatabase();
       assert((await Lead.countDocuments()) === 1, `cycle ${i} lost data`);
-      assert(mongoose.connections.length === 1, `cycle ${i} accumulated connections`);
+      assert(connectCalls.count - before === 1, `cycle ${i} connect count`);
+      assert(mongoose.connection.getClient(), `cycle ${i} missing client`);
     }
   });
 
   await run('stale connection attempt does not clear a newer connection', async () => {
-    const cache = getMongoConnectionCache();
     await connectToDatabase();
-    const current = cache.promise;
-    const stale = Promise.reject(new Error('stale attempt'));
+    proxy.hangNew = true;
+    proxy.dropSockets();
+    await mongoose.disconnect();
+    const stale = connectToDatabase();
     stale.catch(() => undefined);
-    cache.promise = stale;
-    cache.conn = null;
-    // The live connection is still ready, so the helper must keep it.
+    await sleep(150);
+    proxy.hangNew = false;
+    proxy.targetPort = realPort();
+    await mongoose.disconnect().catch(() => undefined);
     await connectToDatabase();
-    assert(mongoose.connection.readyState === 1, 'stale promise dropped live connection');
-    cache.promise = current;
-    cache.conn = mongoose;
+    const liveClient = mongoose.connection.getClient();
+    await stale.catch(() => undefined);
+    await connectToDatabase();
+    assert(mongoose.connection.readyState === 1, 'stale attempt dropped live connection');
+    assert(
+      mongoose.connection.getClient() === liveClient,
+      'stale attempt replaced the live MongoClient',
+    );
+    assert((await Lead.countDocuments()) === 1, 'stale attempt broke reads');
+  });
 
-    let rejectOld: (error: Error) => void = () => undefined;
-    const oldAttempt = new Promise<typeof mongoose>((_, reject) => {
-      rejectOld = reject;
-    });
-    oldAttempt.catch(() => undefined);
-    const newer = Promise.resolve(mongoose);
-    cache.promise = oldAttempt;
-    cache.conn = null;
-    const waiting = oldAttempt.catch((error) => {
-      if (cache.promise === oldAttempt) {
-        cache.promise = null;
-        cache.conn = null;
-      }
-      throw error;
-    });
-    cache.promise = newer;
-    cache.conn = mongoose;
-    rejectOld(new Error('late stale failure'));
-    await waiting.catch(() => undefined);
-    assert(cache.promise === newer, 'stale failure cleared newer promise');
-    assert(cache.conn === mongoose, 'stale failure cleared newer connection');
+  await run('disconnect then failed reconnect recovers on the next request', async () => {
+    const first = await reviewsGET();
+    assert(first.status === 200, `precondition reviews ${first.status}`);
+    await mongoose.disconnect();
+    proxy.dropSockets();
+    proxy.targetPort = 0;
+    const down = await reviewsGET();
+    assert(down.status === 503, `failed reconnect status ${down.status}`);
+
+    proxy.targetPort = realPort();
+    for (let i = 0; i < 3; i += 1) {
+      const recovered = await reviewsGET();
+      assert(recovered.status === 200, `recovery GET ${i} status ${recovered.status}`);
+    }
+  });
+
+  await run('several failed reconnects then recovery', async () => {
+    for (let i = 0; i < 3; i += 1) {
+      await mongoose.disconnect();
+      proxy.dropSockets();
+      proxy.targetPort = 0;
+      const down = await reviewsGET();
+      assert(down.status === 503, `failed reconnect ${i} status ${down.status}`);
+    }
+    proxy.targetPort = realPort();
+    const recovered = await reviewsGET();
+    assert(recovered.status === 200, `recovery after failed reconnects ${recovered.status}`);
+  });
+
+  await run('20 parallel requests succeed after failed reconnect recovery', async () => {
+    await mongoose.disconnect();
+    proxy.dropSockets();
+    proxy.targetPort = 0;
+    const down = await reviewsGET();
+    assert(down.status === 503, 'outage before parallel recovery');
+    proxy.targetPort = realPort();
+    const first = await reviewsGET();
+    assert(first.status === 200, `first recovery GET ${first.status}`);
+    const client = mongoose.connection.getClient();
+    const responses = await Promise.all(
+      Array.from({ length: 20 }, () => reviewsGET()),
+    );
+    assert(
+      responses.every((response) => response.status === 200),
+      'parallel GET after failed reconnect recovery',
+    );
+    assert(
+      mongoose.connection.getClient() === client,
+      'parallel recovery replaced the MongoClient',
+    );
+  });
+
+  await run('repeated failed reconnect cycles recover', async () => {
+    for (let i = 0; i < 3; i += 1) {
+      await mongoose.disconnect();
+      proxy.dropSockets();
+      proxy.targetPort = 0;
+      const down = await reviewsGET();
+      assert(down.status === 503, `cycle ${i} down status ${down.status}`);
+      proxy.targetPort = realPort();
+      const up = await reviewsGET();
+      assert(up.status === 200, `cycle ${i} recovery status ${up.status}`);
+    }
   });
 
   await run('POST /api/leads returns 503 when database is unavailable', async () => {
@@ -405,9 +521,7 @@ async function main() {
   });
 
   await run('public APIs and health recover after database returns', async () => {
-    proxy.targetPort = Number(
-      new URL(env.replset!.getUri().replace('mongodb://', 'http://')).port,
-    );
+    proxy.targetPort = realPort();
     await waitUntil(
       async () => {
         const health = await healthGET();
@@ -434,6 +548,70 @@ async function main() {
     assert(loaded.status === 200 && loadedBody.length === 1, 'approved review loaded');
   });
 
+  await run('hung find returns 503 and recovers after responses resume', async () => {
+    const warmup = await reviewsGET();
+    assert(warmup.status === 200, 'warmup before hang');
+    proxy.pauseResponses = true;
+    const started = Date.now();
+    const hung = await reviewsGET();
+    const elapsed = Date.now() - started;
+    const hungBody = (await hung.json()) as { error?: string };
+    assert(hung.status === 503, `hung find status ${hung.status}`);
+    assert(!Array.isArray(hungBody), 'hung find returned a list');
+    assert(elapsed < REVIEW_READ_BUDGET_MS + 1500, `hung find took ${elapsed}ms`);
+    assert(elapsed >= 1000, `hung find returned too quickly: ${elapsed}ms`);
+
+    let threw = false;
+    proxy.pauseResponses = true;
+    const sectionStarted = Date.now();
+    try {
+      await getApprovedReviews();
+    } catch {
+      threw = true;
+    }
+    assert(threw, 'ReviewsSection loader did not fail on hung find');
+    assert(
+      Date.now() - sectionStarted < REVIEW_READ_BUDGET_MS + 1500,
+      'ReviewsSection loader hung past the read budget',
+    );
+
+    proxy.resumeResponses();
+    await waitUntil(
+      async () => {
+        const recovered = await reviewsGET();
+        return recovered.status === 200;
+      },
+      10_000,
+      'reviews did not recover after hung find',
+    );
+  });
+
+  await run('repeated hung finds do not exhaust the pool', async () => {
+    for (let i = 0; i < 3; i += 1) {
+      proxy.pauseResponses = true;
+      const hung = await reviewsGET();
+      assert(hung.status === 503, `repeat hang ${i} status ${hung.status}`);
+      proxy.resumeResponses();
+      await waitUntil(
+        async () => (await reviewsGET()).status === 200,
+        10_000,
+        `repeat hang ${i} did not recover`,
+      );
+    }
+    const client = mongoose.connection.getClient();
+    const responses = await Promise.all(
+      Array.from({ length: 20 }, () => reviewsGET()),
+    );
+    assert(
+      responses.every((response) => response.status === 200),
+      'pool exhausted after repeated hangs',
+    );
+    assert(
+      mongoose.connection.getClient() === client,
+      'repeated hangs replaced the MongoClient',
+    );
+  });
+
   await run('lead retry after recovery does not create a duplicate', async () => {
     const key = randomUUID();
     const first = await leadsPOST(leadRequest('10.4.1.3', key));
@@ -445,14 +623,7 @@ async function main() {
     const down = await leadsPOST(leadRequest('10.4.1.3', key));
     assert(down.status === 503, `retry during outage status ${down.status}`);
 
-    proxy.targetPort = Number(
-      new URL(env.replset!.getUri().replace('mongodb://', 'http://')).port,
-    );
-    await waitUntil(
-      async () => mongoose.connection.readyState === 1 || true,
-      1000,
-      'noop',
-    );
+    proxy.targetPort = realPort();
     let retryBody: { id?: string; replayed?: boolean } = {};
     await waitUntil(
       async () => {
@@ -499,6 +670,7 @@ async function main() {
 
   const failed = results.filter((item) => !item.ok);
   console.log(`\n${results.length - failed.length}/${results.length} passed`);
+  mongoose.connect = originalConnect;
   await mongoose.disconnect().catch(() => undefined);
   await proxy.stop();
   if (env.replset) await env.replset.stop();

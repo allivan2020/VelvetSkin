@@ -40,10 +40,10 @@ if (!cached) {
   cached = global.mongoose = { conn: null, promise: null };
 }
 
-// True only after this process has opened the default connection at least once.
-// A failed first connect must retry mongoose.connect(); a later network drop
-// is left to the driver's own reconnect.
-let openedSuccessfully = false;
+// The MongoClient that last completed a successful open.
+// A failed reconnect must not keep waiting on a client that never became ready.
+// A later network drop on this same client is left to the driver's reconnect.
+let openedClient: ReturnType<mongoose.Connection['getClient']> | null = null;
 
 export class MongoUnavailableError extends Error {
   constructor(message = 'MongoDB unavailable') {
@@ -63,12 +63,16 @@ function explicitlyClosed() {
   );
 }
 
-function hasClient() {
+function currentClient() {
   try {
-    return Boolean(mongoose.connection.getClient());
+    return mongoose.connection.getClient();
   } catch {
-    return false;
+    return null;
   }
+}
+
+function markOpenedClient() {
+  openedClient = currentClient();
 }
 
 function sleep(ms: number) {
@@ -120,14 +124,15 @@ async function awaitAttempt(attempt: Promise<typeof mongoose>) {
     // A newer attempt owns the cache. Do not let this result overwrite it.
     if (cached.promise === attempt) {
       cached.conn = conn;
+      markOpenedClient();
     }
-    openedSuccessfully = true;
     return conn;
   } catch (error) {
     // A stale failure must not clear a newer in-flight connection.
     if (cached.promise === attempt) {
       cached.promise = null;
       cached.conn = null;
+      openedClient = null;
     }
     throw error;
   }
@@ -149,7 +154,7 @@ function startConnect() {
 async function connectToDatabase() {
   if (readyState() === 1) {
     cached.conn = mongoose;
-    openedSuccessfully = true;
+    markOpenedClient();
     return mongoose;
   }
 
@@ -180,11 +185,17 @@ async function connectToDatabase() {
     return awaitAttempt(cached.promise);
   }
 
-  // Network outage after a successful open: the existing client reconnects by itself.
-  // A failed first connect must not wait here — the next call opens the connection again.
-  if (openedSuccessfully && !explicitlyClosed() && hasClient()) {
+  // Network outage after this client opened successfully: wait for driver reconnect.
+  // A failed reconnect leaves a different or never-opened client, so the next
+  // call must run mongoose.connect() again instead of waiting on that client.
+  if (
+    openedClient &&
+    currentClient() === openedClient &&
+    !explicitlyClosed()
+  ) {
     await waitUntilReadyState(1, MONGO_SERVER_SELECTION_TIMEOUT_MS);
     cached.conn = mongoose;
+    markOpenedClient();
     return mongoose;
   }
 
