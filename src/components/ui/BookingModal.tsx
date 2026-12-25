@@ -6,6 +6,11 @@ import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
 import { useTranslations } from 'next-intl';
 import { X, AlertCircle, Loader2 } from 'lucide-react';
 import { clsx } from 'clsx';
+import {
+  createLeadIdempotencyKey,
+  fingerprintLeadPayload,
+  readLeadSuccess,
+} from '@/lib/lead-submit-key';
 
 const TURNSTILE_SITE_KEY =
   process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '0x4AAAAAACppbzwvZa1GFBX5';
@@ -16,6 +21,9 @@ const BookingModal = () => {
   const t = useTranslations('BookingModal');
   const turnstileRef = useRef<TurnstileInstance>(null);
   const reduceMotion = useReducedMotion();
+  const submittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(createLeadIdempotencyKey());
+  const payloadFingerprintRef = useRef('');
 
   const [isOpen, setIsOpen] = useState(false);
   const [status, setStatus] = useState<
@@ -31,6 +39,7 @@ const BookingModal = () => {
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const closeModal = useCallback(() => {
+    if (submittingRef.current) return;
     setIsOpen(false);
     setTimeout(() => {
       setStatus('idle');
@@ -38,6 +47,9 @@ const BookingModal = () => {
       setValidationError(null);
       setPreferredTime('');
       setFormData({ name: '', phone: '+380', service: '' });
+      submittingRef.current = false;
+      payloadFingerprintRef.current = '';
+      idempotencyKeyRef.current = createLeadIdempotencyKey();
       turnstileRef.current?.reset();
     }, 300);
   }, []);
@@ -77,6 +89,7 @@ const BookingModal = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || status === 'loading') return;
     setValidationError(null);
 
     if (formData.phone.length < 13) {
@@ -94,28 +107,54 @@ const BookingModal = () => {
       return;
     }
 
-    setStatus('loading');
-
     const timeLabel = t(`times.${preferredTime}`);
+    const payload = {
+      name: formData.name,
+      contact: formData.phone,
+      selections: [formData.service, `Час: ${timeLabel}`],
+      type: 'Запис з кнопки',
+    };
+    const fingerprint = fingerprintLeadPayload(payload);
+    if (
+      payloadFingerprintRef.current &&
+      payloadFingerprintRef.current !== fingerprint
+    ) {
+      idempotencyKeyRef.current = createLeadIdempotencyKey();
+    }
+    payloadFingerprintRef.current = fingerprint;
+
+    submittingRef.current = true;
+    setStatus('loading');
 
     try {
       const res = await fetch('/api/leads', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: formData.name,
-          contact: formData.phone,
-          selections: [formData.service, `Час: ${timeLabel}`],
-          type: 'Запис з кнопки',
+          ...payload,
           captcha: captchaToken,
+          idempotencyKey: idempotencyKeyRef.current,
         }),
       });
 
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Server error');
+      let data: unknown = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
       }
 
+      const leadId = readLeadSuccess(data);
+      if (!res.ok || !leadId) {
+        const message =
+          data && typeof data === 'object' && 'error' in data
+            ? String((data as { error?: unknown }).error || '')
+            : '';
+        throw new Error(message || 'Server error');
+      }
+
+      idempotencyKeyRef.current = createLeadIdempotencyKey();
+      payloadFingerprintRef.current = '';
       setStatus('success');
       setTimeout(closeModal, 8000);
     } catch (error) {
@@ -123,6 +162,8 @@ const BookingModal = () => {
       setStatus('error');
       setCaptchaToken(null);
       turnstileRef.current?.reset();
+    } finally {
+      submittingRef.current = false;
     }
   };
 

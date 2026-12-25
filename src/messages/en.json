@@ -260,13 +260,15 @@
     "buttons": {
       "next": "Next",
       "back": "Back",
-      "submit": "Check availability"
+      "submit": "Check availability",
+      "sending": "Sending..."
     },
     "errors": {
       "name": "Name must be at least 2 characters long",
       "contact": "Enter a valid number (+380...) or @username",
       "telegram": "Enter a valid Telegram handle (e.g., @username)",
-      "captcha": "Please verify that you are not a robot."
+      "captcha": "Please verify that you are not a robot.",
+      "server": "Could not send the request. Check the details and try again."
     }
   }
 }

@@ -4,21 +4,19 @@ import { useState } from 'react';
 import Image from 'next/image';
 import { useTranslations } from 'next-intl';
 import toast from 'react-hot-toast';
-import QuizModal from '@/components/ui/QuizModal';
-
-interface QuizData {
-  experience: string;
-  selections: string[];
-  name: string;
-  contact: string;
-  captcha: string;
-}
+import QuizModal, {
+  type QuizSubmitPayload,
+  type QuizSubmitResult,
+} from '@/components/ui/QuizModal';
+import { readLeadSuccess } from '@/lib/lead-submit-key';
 
 const About = () => {
   const t = useTranslations('About');
   const [isQuizOpen, setIsQuizOpen] = useState(false);
 
-  const handleQuizSubmit = async (data: QuizData) => {
+  const handleQuizSubmit = async (
+    data: QuizSubmitPayload,
+  ): Promise<QuizSubmitResult> => {
     const toastId = toast.loading(t('messages.loading'));
 
     try {
@@ -32,18 +30,33 @@ const About = () => {
           selections: data.selections,
           type: 'Квіз',
           captcha: data.captcha,
+          idempotencyKey: data.idempotencyKey,
         }),
       });
 
-      if (response.ok) {
-        toast.success(t('messages.success'), { id: toastId });
-        setIsQuizOpen(false);
-      } else {
-        toast.error(t('messages.error'), { id: toastId });
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
       }
+
+      const leadId = readLeadSuccess(body);
+      if (!response.ok || !leadId) {
+        toast.error(t('messages.error'), { id: toastId });
+        const error =
+          body && typeof body === 'object' && 'error' in body
+            ? String((body as { error?: unknown }).error || t('messages.error'))
+            : t('messages.error');
+        return { ok: false, error };
+      }
+
+      toast.success(t('messages.success'), { id: toastId });
+      return { ok: true, id: leadId };
     } catch (error) {
       console.error('Submit error:', error);
       toast.error(t('messages.error'), { id: toastId });
+      return { ok: false, error: t('messages.error') };
     }
   };
 

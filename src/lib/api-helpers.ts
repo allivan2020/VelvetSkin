@@ -70,6 +70,10 @@ export function rateLimit(
   return { ok: true };
 }
 
+function turnstileTimeoutMs() {
+  return Number(process.env.TURNSTILE_TIMEOUT_MS) || 5_000;
+}
+
 export async function verifyTurnstile(token: string | undefined | null) {
   if (!token) {
     return { ok: false as const, error: 'Капча відсутня' };
@@ -81,21 +85,49 @@ export async function verifyTurnstile(token: string | undefined | null) {
     return { ok: false as const, error: 'Капча недоступна' };
   }
 
-  const response = await fetch(
-    'https://challenges.cloudflare.com/turnstile/v0/siteverify',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: `secret=${encodeURIComponent(secret)}&response=${encodeURIComponent(token)}`,
-    },
-  );
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), turnstileTimeoutMs());
 
-  const data = (await response.json()) as { success?: boolean };
-  if (!data.success) {
-    return { ok: false as const, error: 'Капча не пройдена' };
+  try {
+    const response = await fetch(
+      'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `secret=${encodeURIComponent(secret)}&response=${encodeURIComponent(token)}`,
+        signal: controller.signal,
+      },
+    );
+
+    if (!response.ok) {
+      return { ok: false as const, error: 'Капча недоступна' };
+    }
+
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      return { ok: false as const, error: 'Капча недоступна' };
+    }
+
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      (data as { success?: unknown }).success !== true
+    ) {
+      return { ok: false as const, error: 'Капча не пройдена' };
+    }
+
+    return { ok: true as const };
+  } catch (error) {
+    console.error(
+      'Turnstile verification failed:',
+      error instanceof Error ? error.name : 'error',
+    );
+    return { ok: false as const, error: 'Капча недоступна' };
+  } finally {
+    clearTimeout(timer);
   }
-
-  return { ok: true as const };
 }
 
 export async function requireAdmin(req: Request) {

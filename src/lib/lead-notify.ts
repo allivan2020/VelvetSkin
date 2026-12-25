@@ -539,6 +539,7 @@ export function sanitizeLeadForAdmin<T extends Record<string, unknown>>(lead: T)
   const rest = { ...lead };
   delete rest.notifyLeadText;
   delete rest.notifyAgentText;
+  delete rest.idempotencyKey;
   return rest;
 }
 

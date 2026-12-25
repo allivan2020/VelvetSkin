@@ -32,14 +32,25 @@ export const leadStatusSchema = z.enum([
   'Відмова',
 ]);
 
-export const createLeadSchema = z.object({
-  name: z.string().trim().min(2).max(100),
-  contact: z.string().trim().min(4).max(100),
-  experience: z.string().trim().max(500).optional(),
-  selections: z.array(z.string().trim().max(200)).max(30).optional(),
-  type: z.string().trim().max(100).optional(),
-  captcha: z.string().min(1, 'Капча обовʼязкова'),
-});
+export const createLeadSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100),
+    contact: z.string().trim().min(4).max(100),
+    experience: z.string().trim().max(500).optional(),
+    selections: z.array(z.string().trim().max(200)).max(30).optional(),
+    type: z.string().trim().max(100).optional(),
+    captcha: z.string().min(1, 'Капча обовʼязкова').optional(),
+    idempotencyKey: z
+      .string()
+      .regex(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+        'Невірний ключ заявки',
+      )
+      .optional(),
+  })
+  .refine((data) => Boolean(data.idempotencyKey) || Boolean(data.captcha), {
+    message: 'Капча обовʼязкова',
+  });
 
 export const patchLeadSchema = z.object({
   id: objectIdSchema,
