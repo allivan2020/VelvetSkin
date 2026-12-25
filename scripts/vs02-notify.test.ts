@@ -1082,6 +1082,125 @@ async function main() {
     );
   });
 
+  await run('failed retry of returned incident waits for cooldown', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.27'));
+    const body = (await res.json()) as { id?: string };
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+
+    telegramMode = 'ok';
+    await evaluateMonitorAndNotify();
+    const afterAlert = await AppSettings.findOne({ key: 'default' }).lean();
+    const incidentKey = afterAlert?.monitorLastAlertKey;
+    assert(incidentKey && incidentKey !== 'ok', 'incident A stored as delivered');
+
+    await Lead.updateOne(
+      { _id: body.id },
+      {
+        $set: {
+          'notify.lead.status': 'sent',
+          'notify.agent.status': 'sent',
+        },
+      },
+    );
+    telegramMode = '500';
+    await evaluateMonitorAndNotify();
+    const afterRecoveryFail = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(
+      afterRecoveryFail?.monitorLastAlertKey === incidentKey,
+      'failed recovery not stored as delivered',
+    );
+
+    await Lead.updateOne(
+      { _id: body.id },
+      {
+        $set: {
+          'notify.lead.status': 'failed',
+          'notify.lead.retryable': true,
+          'notify.agent.status': 'sent',
+        },
+      },
+    );
+    telegramMode = '401';
+    telegramCalls = [];
+    await sleep(50);
+    await evaluateMonitorAndNotify();
+    const failedRetry = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(failedRetry === 1, `returned incident alert attempted, got ${failedRetry}`);
+    const afterFailedRetry = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(
+      afterFailedRetry?.monitorLastAlertKey === incidentKey,
+      'failed retry not stored as delivered',
+    );
+    assert(
+      (afterFailedRetry?.monitorAlertFailCount || 0) > 0,
+      'failed retry incremented fail count',
+    );
+
+    telegramMode = 'ok';
+    telegramCalls = [];
+    await evaluateMonitorAndNotify();
+    const beforeCooldown = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(beforeCooldown === 0, `no retry before cooldown, got ${beforeCooldown}`);
+
+    telegramCalls = [];
+    await sleep(50);
+    await evaluateMonitorAndNotify();
+    const afterCooldown = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(
+      afterCooldown === 1,
+      `one successful retry after cooldown, got ${afterCooldown}`,
+    );
+
+    telegramCalls = [];
+    await evaluateMonitorAndNotify();
+    const duplicate = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(duplicate === 0, `no duplicate after successful retry, got ${duplicate}`);
+
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+    telegramMode = '500';
+    for (let i = 0; i < ALERT_MAX_FAILS; i++) {
+      await evaluateMonitorAndNotify();
+      await sleep(50);
+    }
+    telegramCalls = [];
+    await sleep(50);
+    const blocked = await evaluateMonitorAndNotify();
+    const afterLimit = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(afterLimit === 0, `five-error limit preserved, got ${afterLimit}`);
+    assert(blocked.skipped === 'max_fails', 'max fails skip preserved');
+  });
+
   await mongoose.disconnect();
   await mongod.stop();
 

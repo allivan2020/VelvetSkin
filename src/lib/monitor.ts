@@ -372,7 +372,9 @@ export async function evaluateMonitorAndNotify() {
     };
 
     const continuousIncident =
-      fingerprint === lastDelivered && previous === fingerprint;
+      fingerprint === lastDelivered &&
+      previous === fingerprint &&
+      failCount === 0;
     if (continuousIncident) {
       const saved = await saveOwnedAlertState(claimId, basePatch);
       return {
