@@ -1009,6 +1009,79 @@ async function main() {
     );
   });
 
+  await run('recovery fail then same incident alerts again', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.26'));
+    const body = (await res.json()) as { id?: string };
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+
+    telegramMode = 'ok';
+    telegramCalls = [];
+    await evaluateMonitorAndNotify();
+    const firstAlerts = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(firstAlerts === 1, `incident A alert delivered, got ${firstAlerts}`);
+    const afterAlert = await AppSettings.findOne({ key: 'default' }).lean();
+    const incidentKey = afterAlert?.monitorLastAlertKey;
+    assert(incidentKey && incidentKey !== 'ok', 'incident A stored as delivered');
+
+    await Lead.updateOne(
+      { _id: body.id },
+      {
+        $set: {
+          'notify.lead.status': 'sent',
+          'notify.agent.status': 'sent',
+        },
+      },
+    );
+    telegramMode = '500';
+    telegramCalls = [];
+    await evaluateMonitorAndNotify();
+    const failedRecoveries = telegramCalls.filter((c) =>
+      c.text.includes('знову працюють'),
+    ).length;
+    assert(failedRecoveries >= 1, `recovery attempted, got ${failedRecoveries}`);
+    const afterRecoveryFail = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(
+      afterRecoveryFail?.monitorLastAlertKey === incidentKey,
+      'failed recovery not stored as delivered',
+    );
+    assert(afterRecoveryFail?.monitorFingerprint === 'ok', 'health fingerprint recovered');
+
+    await Lead.updateOne(
+      { _id: body.id },
+      {
+        $set: {
+          'notify.lead.status': 'failed',
+          'notify.lead.retryable': true,
+          'notify.agent.status': 'sent',
+        },
+      },
+    );
+    telegramMode = 'ok';
+    telegramCalls = [];
+    await sleep(50);
+    await evaluateMonitorAndNotify();
+    const secondAlerts = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(
+      secondAlerts === 1,
+      `same incident after recovery must alert again, got ${secondAlerts}`,
+    );
+  });
+
   await mongoose.disconnect();
   await mongod.stop();
 
