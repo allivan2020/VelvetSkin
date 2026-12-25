@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
 import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import { serializeReviewForAdmin } from '@/lib/crm-serialize';
 import {
   isMongoUnavailableError,
   MONGO_UNAVAILABLE_MESSAGE,
@@ -20,7 +21,11 @@ export async function GET() {
       {},
       { sort: { createdAt: -1 } },
     );
-    return NextResponse.json(reviews);
+    return NextResponse.json(
+      reviews.map((review) =>
+        serializeReviewForAdmin(review as Record<string, unknown>),
+      ),
+    );
   } catch (e) {
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);

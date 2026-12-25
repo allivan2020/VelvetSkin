@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
 import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import { serializeLeadForAdmin } from '@/lib/crm-serialize';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
 import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
@@ -26,7 +27,11 @@ export async function GET() {
       { sort: { createdAt: -1 } },
     );
     return NextResponse.json(
-      leads.map((lead) => sanitizeLeadForAdmin(lead as Record<string, unknown>)),
+      leads.map((lead) =>
+        sanitizeLeadForAdmin(
+          serializeLeadForAdmin(lead as Record<string, unknown>),
+        ),
+      ),
     );
   } catch (e) {
     if (isMongoUnavailableError(e)) {

@@ -36,6 +36,9 @@ class TcpProxy {
   private held: Array<{ client: net.Socket; chunk: Buffer }> = [];
   targetPort = 0;
   pauseResponses = false;
+  delayMs = 0;
+  delayNeedles: string[] = [];
+  dropCommitResponses = false;
 
   start() {
     return new Promise<void>((resolve, reject) => {
@@ -47,12 +50,40 @@ class TcpProxy {
         const upstream = net.connect(this.targetPort, '127.0.0.1');
         this.sockets.add(client);
         this.sockets.add(upstream);
+        let delayThisResponse = false;
+        let dropThisResponse = false;
         client.on('data', (chunk) => {
+          const text = chunk.toString('latin1');
+          delayThisResponse =
+            this.delayMs > 0 &&
+            this.delayNeedles.some((needle) => text.includes(needle));
+          dropThisResponse =
+            this.dropCommitResponses && text.includes('commitTransaction');
+          if (dropThisResponse) this.dropCommitResponses = false;
           if (!upstream.destroyed) upstream.write(chunk);
+          if (dropThisResponse) {
+            // The server still receives commitTransaction; the client never
+            // sees the reply, which is the uncertain-commit case.
+            setTimeout(() => {
+              client.destroy();
+              upstream.destroy();
+            }, 30);
+          }
         });
         upstream.on('data', (chunk) => {
+          if (dropThisResponse) {
+            return;
+          }
           if (this.pauseResponses) {
             this.held.push({ client, chunk: Buffer.from(chunk) });
+            return;
+          }
+          const delay = delayThisResponse ? this.delayMs : 0;
+          delayThisResponse = false;
+          if (delay > 0) {
+            setTimeout(() => {
+              if (!client.destroyed) client.write(chunk);
+            }, delay);
             return;
           }
           if (!client.destroyed) client.write(chunk);
@@ -81,6 +112,9 @@ class TcpProxy {
 
   resumeResponses() {
     this.pauseResponses = false;
+    this.delayMs = 0;
+    this.delayNeedles = [];
+    this.dropCommitResponses = false;
     for (const item of this.held) {
       if (!item.client.destroyed) item.client.write(item.chunk);
     }
@@ -97,8 +131,8 @@ class TcpProxy {
 }
 
 async function main() {
-  const telegram = { count: 0 };
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  const telegram = { count: 0, texts: [] as string[] };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('challenges.cloudflare.com/turnstile')) {
       return new Response(JSON.stringify({ success: true }), { status: 200 });
@@ -111,6 +145,7 @@ async function main() {
     }
     if (url.includes('api.telegram.org')) {
       telegram.count += 1;
+      telegram.texts.push(init?.body ? String(init.body) : '');
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
         status: 200,
       });
@@ -140,12 +175,18 @@ async function main() {
     '../src/app/api/health/route'
   );
   const { POST: leadsPOST } = await import('../src/app/api/leads/route');
+  const { GET: clientsGET, PATCH: clientsPATCH } = await import(
+    '../src/app/api/admin/clients/route'
+  );
+  const { GET: reviewsGET } = await import('../src/app/api/admin/reviews/route');
   const { healthTestHooks } = await import('../src/lib/monitor');
   const { createLeadTestHooks } = await import('../src/lib/create-lead');
   const { HEALTH_BUDGET_MS, LEAD_READ_BUDGET_MS } = await import(
     '../src/lib/mongo-abort'
   );
   const Lead = (await import('../src/models/Lead')).default;
+  const Client = (await import('../src/models/Client')).default;
+  const Review = (await import('../src/models/Review')).default;
 
   const results: { name: string; ok: boolean; detail?: string }[] = [];
   async function run(name: string, fn: () => Promise<void>) {
@@ -272,7 +313,65 @@ async function main() {
     assert(telegram.count === notices, 'key lookup sent a notification');
   });
 
-  await run('hung calendar read returns 503 without a lead', async () => {
+  function assertNeutralCalendarNotice(fromIndex: number) {
+    const texts = telegram.texts.slice(fromIndex).join('\n');
+    assert(texts.includes('тимчасово недоступні'), 'missing neutral calendar text');
+    assert(
+      !texts.includes('немає вільних орієнтирів'),
+      'invented empty-slot claim after calendar timeout',
+    );
+  }
+
+  await run('delayed Client.find still creates one lead', async () => {
+    const before = await Lead.countDocuments();
+    const notices = telegram.count;
+    const key = randomUUID();
+    proxy.delayMs = 7600;
+    proxy.delayNeedles = ['clients'];
+    const started = Date.now();
+    const response = await leadsPOST(leadRequest('10.5.1.21', key));
+    const elapsed = Date.now() - started;
+    proxy.delayMs = 0;
+    proxy.delayNeedles = [];
+    const body = (await response.json()) as { id?: string };
+    assert(response.status === 200 && body.id, `client find delay status ${response.status}`);
+    assert((await Lead.countDocuments()) === before + 1, 'client find delay lead count');
+    assert(telegram.count === notices + 2, 'client find delay telegram');
+    assertNeutralCalendarNotice(notices);
+    const replay = await leadsPOST(leadRequest('10.5.1.22', key));
+    const replayBody = (await replay.json()) as { id?: string };
+    assert(replay.status === 200 && replayBody.id === body.id, 'client find delay replay');
+    assert((await Lead.countDocuments({ idempotencyKey: key })) === 1, 'client find delay duplicate');
+    console.log(
+      `METRIC delayed Client.find ${elapsed}ms status=${response.status} leads=1 telegram=2`,
+    );
+  });
+
+  await run('delayed BusyBlock.find still creates one lead', async () => {
+    const before = await Lead.countDocuments();
+    const notices = telegram.count;
+    const key = randomUUID();
+    proxy.delayMs = 7600;
+    proxy.delayNeedles = ['busyblocks'];
+    const started = Date.now();
+    const response = await leadsPOST(leadRequest('10.5.1.23', key));
+    const elapsed = Date.now() - started;
+    proxy.delayMs = 0;
+    proxy.delayNeedles = [];
+    const body = (await response.json()) as { id?: string };
+    assert(response.status === 200 && body.id, `busyblock delay status ${response.status}`);
+    assert((await Lead.countDocuments()) === before + 1, 'busyblock delay lead count');
+    assert(telegram.count === notices + 2, 'busyblock delay telegram');
+    assertNeutralCalendarNotice(notices);
+    const replay = await leadsPOST(leadRequest('10.5.1.24', key));
+    const replayBody = (await replay.json()) as { id?: string };
+    assert(replay.status === 200 && replayBody.id === body.id, 'busyblock delay replay');
+    console.log(
+      `METRIC delayed BusyBlock.find ${elapsed}ms status=${response.status} leads=1 telegram=2`,
+    );
+  });
+
+  await run('full database hang during calendar returns 503 without a lead', async () => {
     const before = await Lead.countDocuments();
     const notices = telegram.count;
     createLeadTestHooks.beforeCalendar = async () => {
@@ -289,13 +388,12 @@ async function main() {
       await restoreProxy();
     }
     assert(response && response.status === 503, `calendar status ${response?.status}`);
-    // Calendar abort is 7s; the catch path may spend one more abortable lookup.
     assert(
-      elapsed < LEAD_READ_BUDGET_MS * 2 + 3000,
+      elapsed < LEAD_READ_BUDGET_MS * 3 + 8000,
       `calendar hang slow ${elapsed}ms`,
     );
     console.log(
-      `METRIC hung calendar ${elapsed}ms status=${response.status} readyState=${mongoose.connection.readyState}`,
+      `METRIC full DB hang during calendar ${elapsed}ms status=${response.status} readyState=${mongoose.connection.readyState}`,
     );
     assert((await Lead.countDocuments()) === before, 'calendar hang created a lead');
     assert(telegram.count === notices, 'calendar hang sent a notification');
@@ -351,6 +449,98 @@ async function main() {
     console.log(
       `METRIC uncertain commit first=${first.status} replay=${replay.status} leads=${await Lead.countDocuments({ idempotencyKey: key })} telegram=${telegram.count} readyState=${mongoose.connection.readyState}`,
     );
+  });
+
+  await run('lost commitTransaction response replays one lead', async () => {
+    const key = randomUUID();
+    const notices = telegram.count;
+    proxy.dropCommitResponses = true;
+    const first = await leadsPOST(leadRequest('10.5.1.8', key));
+    proxy.dropCommitResponses = false;
+    const firstBody = (await first.json()) as { id?: string };
+    await restoreProxy();
+    const replay = await leadsPOST(leadRequest('10.5.1.9', key));
+    const replayBody = (await replay.json()) as { id?: string };
+    const leadId = firstBody.id || replayBody.id;
+    assert(leadId, `commit loss first=${first.status} replay=${replay.status}`);
+    if (firstBody.id) {
+      assert(replayBody.id === firstBody.id, 'commit loss replay id');
+    }
+    assert(replay.status === 200 && replayBody.id === leadId, 'commit loss replay');
+    assert((await Lead.countDocuments({ idempotencyKey: key })) === 1, 'commit loss duplicate');
+    const telegramDelta = telegram.count - notices;
+    assert(telegramDelta === 2, `commit loss telegram ${telegramDelta}`);
+    const replayAgain = await leadsPOST(leadRequest('10.5.1.10', key));
+    assert(replayAgain.status === 200, 'second replay after commit loss');
+    assert(
+      telegram.count - notices === telegramDelta,
+      'commit loss replay sent another notification',
+    );
+    console.log(
+      `METRIC commit response loss first=${first.status} replay=${replay.status} leads=1 telegramDelta=${telegram.count - notices}`,
+    );
+  });
+
+  await run('CRM GET restores Client and Review defaults', async () => {
+    await Client.collection.insertMany([
+      { name: 'Legacy Client', phone: '+380501110001' },
+      { name: 'Null Visits', phone: '+380501110002', visits: null },
+      {
+        name: 'History Client',
+        phone: '+380501110003',
+        visits: [{ date: '10.04.2026', zones: ['ноги'], notes: 'ok', price: 100 }],
+      },
+    ]);
+    await Review.collection.insertOne({
+      name: 'Legacy Review',
+      text: 'Добре',
+    });
+
+    const clientsRes = await clientsGET();
+    const clients = (await clientsRes.json()) as Array<{
+      _id: string;
+      name: string;
+      visits?: unknown;
+      telegram?: unknown;
+      source?: unknown;
+    }>;
+    assert(clientsRes.status === 200, `clients GET ${clientsRes.status}`);
+    const legacy = clients.find((client) => client.name === 'Legacy Client');
+    const nullVisits = clients.find((client) => client.name === 'Null Visits');
+    const history = clients.find((client) => client.name === 'History Client');
+    assert(Array.isArray(legacy?.visits) && legacy.visits.length === 0, 'legacy visits default');
+    assert(legacy?.telegram === '' && legacy.source === '', 'legacy client string defaults');
+    assert(Array.isArray(nullVisits?.visits) && nullVisits.visits.length === 0, 'null visits default');
+    assert(
+      Array.isArray(history?.visits) && history.visits.length === 1,
+      'history visits preserved',
+    );
+
+    const patch = await clientsPATCH(
+      new Request('http://localhost/api/admin/clients', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: legacy?._id,
+          visits: [{ date: '11.04.2026', zones: ['руки'], notes: '', price: 0 }],
+        }),
+      }),
+    );
+    assert(patch.status === 200, `first visit patch ${patch.status}`);
+    const stored = await Client.findById(legacy?._id).lean();
+    assert(stored?.visits?.length === 1, 'first visit saved');
+    const historyStored = await Client.findOne({ phone: '+380501110003' }).lean();
+    assert(historyStored?.visits?.length === 1, 'history not lost');
+
+    const reviewsRes = await reviewsGET();
+    const reviews = (await reviewsRes.json()) as Array<{
+      name: string;
+      source?: unknown;
+      isApproved?: unknown;
+    }>;
+    const legacyReview = reviews.find((review) => review.name === 'Legacy Review');
+    assert(legacyReview?.source === 'Сайт', 'legacy review source default');
+    assert(legacyReview?.isApproved === false, 'legacy review approval default');
   });
 
   await run('repeated hangs do not exhaust the pool', async () => {

@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { MongoUnavailableError } from '@/lib/mongodb';
+import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
 
 export const HEALTH_BUDGET_MS = 7_000;
 export const LEAD_READ_BUDGET_MS = 7_000;
@@ -39,6 +39,20 @@ export function abortOptions<T extends Record<string, unknown>>(
   signal: AbortSignal,
 ): T & { signal: AbortSignal } {
   return { ...options, signal };
+}
+
+export async function mongoIsReachable(timeoutMs = 2_000): Promise<boolean> {
+  try {
+    await connectToDatabase();
+    const db = mongoose.connection.db;
+    if (!db) return false;
+    await withMongoAbort(timeoutMs, (signal) =>
+      db.admin().command({ ping: 1 }, abortOptions({}, signal)),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function findCollectionWithAbort(
