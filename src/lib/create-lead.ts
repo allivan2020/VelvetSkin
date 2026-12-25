@@ -1,7 +1,10 @@
 import mongoose from 'mongoose';
 import connectToDatabase from '@/lib/mongodb';
+import { LEAD_READ_BUDGET_MS, withMongoAbort } from '@/lib/mongo-abort';
+import { isMongoUnavailableError } from '@/lib/mongo-unavailable';
 import Lead from '@/models/Lead';
 import Client from '@/models/Client';
+import BusyBlock from '@/models/BusyBlock';
 import { generateLeadSummary } from '@/lib/groq';
 import {
   draftClientReplyUk,
@@ -9,7 +12,7 @@ import {
 } from '@/lib/appointments';
 import {
   busyBlocksToOccupied,
-  listUpcomingBusyBlocks,
+  type BusyBlockRecord,
 } from '@/lib/busy-calendar';
 import {
   errorResponse,
@@ -44,6 +47,7 @@ import { NextResponse } from 'next/server';
 const AI_SUMMARY_TIMEOUT_MS = 3_000;
 
 export const createLeadTestHooks: {
+  beforeCalendar?: () => void | Promise<void>;
   beforeSave?: () => void | Promise<void>;
   afterSave?: () => void | Promise<void>;
 } = {};
@@ -82,28 +86,52 @@ async function generateLeadSummaryWithTimeout(
 }
 
 async function loadFreeWindows() {
-  const booked = await Client.find({
-    nextAppointment: { $exists: true, $nin: [null, ''] },
-  })
-    .select('nextAppointment nextAppointmentTime')
-    .lean();
+  const budget = LEAD_READ_BUDGET_MS;
+  return withMongoAbort(budget, async (signal) => {
+    const booked = await mongoose.connection
+      .collection(Client.collection.name)
+      .find(
+        { nextAppointment: { $exists: true, $nin: [null, ''] } },
+        {
+          signal,
+          maxTimeMS: budget,
+          projection: { nextAppointment: 1, nextAppointmentTime: 1 },
+        },
+      )
+      .toArray();
 
-  let phoneOccupied: ReturnType<typeof busyBlocksToOccupied> = [];
-  try {
-    const notes = await listUpcomingBusyBlocks(80);
-    phoneOccupied = busyBlocksToOccupied(notes);
-  } catch (e) {
-    console.error('Busy blocks for free windows failed:', e);
-  }
+    let phoneOccupied: ReturnType<typeof busyBlocksToOccupied> = [];
+    try {
+      const now = new Date();
+      const end = new Date(now.getTime() + 21 * 86400000);
+      const notes = await mongoose.connection
+        .collection(BusyBlock.collection.name)
+        .find(
+          {
+            source: 'personal_ics',
+            endAt: { $gte: now },
+            startAt: { $lte: end },
+          },
+          { signal, maxTimeMS: budget },
+        )
+        .sort({ startAt: 1 })
+        .limit(80)
+        .toArray();
+      phoneOccupied = busyBlocksToOccupied(notes as BusyBlockRecord[]);
+    } catch (e) {
+      if (signal.aborted || isMongoUnavailableError(e)) throw e;
+      console.error('Busy blocks for free windows failed:', e);
+    }
 
-  return suggestFreeWindows([
-    ...booked.map((c) => ({
-      clientId: String(c._id),
-      date: String(c.nextAppointment),
-      time: (c.nextAppointmentTime as string) || '10:00',
-    })),
-    ...phoneOccupied,
-  ]);
+    return suggestFreeWindows([
+      ...booked.map((c) => ({
+        clientId: String(c._id),
+        date: String(c.nextAppointment),
+        time: (c.nextAppointmentTime as string) || '10:00',
+      })),
+      ...phoneOccupied,
+    ]);
+  });
 }
 
 function replayResponse(leadId: unknown) {
@@ -142,8 +170,12 @@ async function prepareLeadPayload(input: {
 
   let freeWindows: { date: string; time: string }[] = [];
   try {
+    if (createLeadTestHooks.beforeCalendar) {
+      await createLeadTestHooks.beforeCalendar();
+    }
     freeWindows = await loadFreeWindows();
   } catch (e) {
+    if (isMongoUnavailableError(e)) throw e;
     console.error('Free windows lookup failed:', e);
   }
 

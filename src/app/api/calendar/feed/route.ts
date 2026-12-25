@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
+import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import { isMongoUnavailableError } from '@/lib/mongo-unavailable';
 import Client from '@/models/Client';
 import { buildIcsCalendar } from '@/lib/appointments';
 import { timingSafeEqual } from 'crypto';
@@ -33,21 +35,27 @@ export async function GET(req: NextRequest) {
 
   try {
     await connectToDatabase();
-    const clients = await Client.find({
-      nextAppointment: { $exists: true, $nin: [null, ''] },
-    })
-      .select(
-        'name phone nextAppointment nextAppointmentTime nextAppointmentService',
-      )
-      .lean();
+    const clients = await findCollectionWithAbort(
+      Client.collection.name,
+      { nextAppointment: { $exists: true, $nin: [null, ''] } },
+      {
+        projection: {
+          name: 1,
+          phone: 1,
+          nextAppointment: 1,
+          nextAppointmentTime: 1,
+          nextAppointmentService: 1,
+        },
+      },
+    );
 
     const events = clients.map((c) => {
       const id = String(c._id);
-      const time = c.nextAppointmentTime || '10:00';
-      const service = c.nextAppointmentService || '';
+      const time = String(c.nextAppointmentTime || '10:00');
+      const service = String(c.nextAppointmentService || '');
       return {
         uid: `velvetskin-${id}@velvetskinzp.com`,
-        summary: `VelvetSkin: ${c.name}`,
+        summary: `VelvetSkin: ${String(c.name ?? '')}`,
         description: [
           c.phone ? `Тел: ${c.phone}` : '',
           service ? `Послуга: ${service}` : '',
@@ -72,6 +80,9 @@ export async function GET(req: NextRequest) {
     });
   } catch (e) {
     console.error('Calendar feed error:', e);
+    if (isMongoUnavailableError(e)) {
+      return NextResponse.json({ error: 'Feed unavailable' }, { status: 503 });
+    }
     return NextResponse.json({ error: 'Feed error' }, { status: 500 });
   }
 }

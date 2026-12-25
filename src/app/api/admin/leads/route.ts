@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
+import { findCollectionWithAbort } from '@/lib/mongo-abort';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
 import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
@@ -13,19 +14,24 @@ import {
 export async function GET() {
   try {
     await connectToDatabase();
-    const leads = await Lead.find({
-      $or: [
-        { status: { $in: ['Новий', 'В роботі'] } },
-        { status: { $exists: false } },
-        { status: null },
-      ],
-    })
-      .sort({ createdAt: -1 })
-      .lean();
+    const leads = await findCollectionWithAbort(
+      Lead.collection.name,
+      {
+        $or: [
+          { status: { $in: ['Новий', 'В роботі'] } },
+          { status: { $exists: false } },
+          { status: null },
+        ],
+      },
+      { sort: { createdAt: -1 } },
+    );
     return NextResponse.json(
       leads.map((lead) => sanitizeLeadForAdmin(lead as Record<string, unknown>)),
     );
   } catch (e) {
+    if (isMongoUnavailableError(e)) {
+      return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
+    }
     return errorResponse('Помилка завантаження', 500, e);
   }
 }

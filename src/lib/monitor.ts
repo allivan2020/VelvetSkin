@@ -1,5 +1,13 @@
 import { randomUUID } from 'crypto';
+import mongoose from 'mongoose';
 import connectToDatabase from '@/lib/mongodb';
+import {
+  abortOptions,
+  HEALTH_BUDGET_MS,
+  remainingBudget,
+  withMongoAbort,
+} from '@/lib/mongo-abort';
+import { isMongoUnavailableError } from '@/lib/mongo-unavailable';
 import AppSettings from '@/models/AppSettings';
 import Lead from '@/models/Lead';
 import { logTelegramEvent, notifyTelegram } from '@/lib/telegram';
@@ -188,9 +196,9 @@ export async function pingHealthcheck(
   }
 }
 
-async function countProblemDeliveries(now = new Date()) {
+function problemDeliveryFilter(now = new Date()) {
   const graceBefore = new Date(now.getTime() - DELIVERY_GRACE_MS);
-  return Lead.countDocuments({
+  return {
     notifyResolvedAt: null,
     $and: [
       {
@@ -215,27 +223,101 @@ async function countProblemDeliveries(now = new Date()) {
         ],
       },
     ],
-  });
+  };
 }
 
+function unavailableHealth(): HealthSnapshot {
+  return {
+    ok: false,
+    db: false,
+    remindersCron: 'pending',
+    busySyncCron: 'pending',
+    digest: 'pending',
+    telegramDelivery: 'degraded',
+    failedCount: 0,
+  };
+}
+
+async function getHealthSettingsDoc(deadline: number) {
+  const remaining = remainingBudget(deadline);
+  if (remaining <= 0) {
+    throw new Error('Health budget exhausted');
+  }
+
+  // Health upsert is idempotent: aborting it cannot invent a healthy snapshot.
+  const settings = await withMongoAbort(remaining, (signal) =>
+    mongoose.connection.collection(AppSettings.collection.name).findOneAndUpdate(
+      { key: 'default' },
+      { $setOnInsert: { key: 'default', monitorArmedAt: new Date() } },
+      abortOptions(
+        { upsert: true, returnDocument: 'after' as const, maxTimeMS: remaining },
+        signal,
+      ),
+    ),
+  );
+  if (!settings) {
+    throw new Error('AppSettings unavailable');
+  }
+  if (!settings.monitorArmedAt) {
+    const armRemaining = remainingBudget(deadline);
+    if (armRemaining <= 0) {
+      throw new Error('Health budget exhausted');
+    }
+    await withMongoAbort(armRemaining, (signal) =>
+      mongoose.connection.collection(AppSettings.collection.name).updateOne(
+        { key: 'default', $or: [{ monitorArmedAt: null }, { monitorArmedAt: { $exists: false } }] },
+        { $set: { monitorArmedAt: new Date() } },
+        abortOptions({ maxTimeMS: armRemaining }, signal),
+      ),
+    );
+    settings.monitorArmedAt = new Date();
+  }
+  return settings;
+}
+
+async function countHealthProblemDeliveries(deadline: number) {
+  const remaining = remainingBudget(deadline);
+  if (remaining <= 0) {
+    throw new Error('Health budget exhausted');
+  }
+  return withMongoAbort(remaining, (signal) =>
+    mongoose.connection
+      .collection(Lead.collection.name)
+      .countDocuments(problemDeliveryFilter(), { signal, maxTimeMS: remaining }),
+  );
+}
+
+export const healthTestHooks: {
+  afterSettings?: () => void | Promise<void>;
+} = {};
+
 export async function getHealthSnapshot(): Promise<HealthSnapshot> {
+  const deadline = Date.now() + HEALTH_BUDGET_MS;
   try {
     await connectToDatabase();
   } catch {
-    return {
-      ok: false,
-      db: false,
-      remindersCron: 'pending',
-      busySyncCron: 'pending',
-      digest: 'pending',
-      telegramDelivery: 'degraded',
-      failedCount: 0,
-    };
+    return unavailableHealth();
+  }
+
+  let settings: Awaited<ReturnType<typeof getHealthSettingsDoc>>;
+  let failedCount = 0;
+  try {
+    settings = await getHealthSettingsDoc(deadline);
+    if (healthTestHooks.afterSettings) {
+      await healthTestHooks.afterSettings();
+    }
+    failedCount = await countHealthProblemDeliveries(deadline);
+  } catch (error) {
+    if (
+      isMongoUnavailableError(error) ||
+      (error instanceof Error && error.message === 'Health budget exhausted')
+    ) {
+      return unavailableHealth();
+    }
+    throw error;
   }
 
   const now = Date.now();
-  const settings = await getSettingsDoc();
-  const failedCount = await countProblemDeliveries();
   const calendarConfigured = Boolean(settings.personalIcsUrl);
 
   const remindersCron = cronHealth(

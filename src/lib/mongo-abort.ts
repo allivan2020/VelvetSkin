@@ -1,0 +1,65 @@
+import mongoose from 'mongoose';
+import { MongoUnavailableError } from '@/lib/mongodb';
+
+export const HEALTH_BUDGET_MS = 7_000;
+export const LEAD_READ_BUDGET_MS = 7_000;
+export const CRM_READ_BUDGET_MS = 7_000;
+
+export async function withMongoAbort<T>(
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const budget = Math.max(1, timeoutMs);
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new MongoUnavailableError('MongoDB operation timed out'));
+  }, budget);
+
+  try {
+    return await run(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : new MongoUnavailableError('MongoDB operation timed out');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function remainingBudget(deadline: number) {
+  return deadline - Date.now();
+}
+
+/** Driver runtime accepts AbortSignal on writes; some option types omit it. */
+export function abortOptions<T extends Record<string, unknown>>(
+  options: T,
+  signal: AbortSignal,
+): T & { signal: AbortSignal } {
+  return { ...options, signal };
+}
+
+export async function findCollectionWithAbort(
+  collectionName: string,
+  filter: Record<string, unknown>,
+  options: {
+    timeoutMs?: number;
+    sort?: Record<string, 1 | -1>;
+    projection?: Record<string, 0 | 1>;
+    limit?: number;
+  } = {},
+) {
+  const budget = Math.max(1, options.timeoutMs ?? CRM_READ_BUDGET_MS);
+  return withMongoAbort(budget, (signal) => {
+    let cursor = mongoose.connection.collection(collectionName).find(filter, {
+      signal,
+      maxTimeMS: budget,
+      ...(options.projection ? { projection: options.projection } : {}),
+    });
+    if (options.sort) cursor = cursor.sort(options.sort);
+    if (options.limit) cursor = cursor.limit(options.limit);
+    return cursor.toArray();
+  });
+}
