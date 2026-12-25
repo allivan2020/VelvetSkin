@@ -14,6 +14,8 @@ const NotifyPartSchema = new mongoose.Schema(
     lastAttemptAt: { type: Date, default: null },
     sentAt: { type: Date, default: null },
     lockUntil: { type: Date, default: null },
+    claimId: { type: String, default: null },
+    nextRetryAt: { type: Date, default: null },
   },
   { _id: false },
 );
@@ -40,6 +42,8 @@ const LeadSchema = new mongoose.Schema({
     lead: { type: NotifyPartSchema, default: undefined },
     agent: { type: NotifyPartSchema, default: undefined },
   },
+  /** Owner closed the delivery incident. Part statuses stay factual. */
+  notifyResolvedAt: { type: Date, default: null },
 });
 
 export default mongoose.models.Lead || mongoose.model('Lead', LeadSchema);

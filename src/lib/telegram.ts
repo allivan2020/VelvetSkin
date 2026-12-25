@@ -8,6 +8,7 @@ export type NotifyTelegramResult =
       uncertain: boolean;
       status?: number;
       retryAfterMs?: number;
+      deferred?: boolean;
     };
 
 type TelegramAttemptResult = NotifyTelegramResult;
@@ -24,6 +25,8 @@ export type TelegramFailKind =
 
 const TELEGRAM_TIMEOUT_MS = Number(process.env.TELEGRAM_TIMEOUT_MS) || 8_000;
 const TELEGRAM_MAX_ATTEMPTS = 3;
+const TELEGRAM_RETRY_BUDGET_MS =
+  Number(process.env.TELEGRAM_RETRY_BUDGET_MS) || 8_000;
 /** Telegram Bot API hard limit for sendMessage text. */
 const TELEGRAM_MAX_TEXT = 4096;
 
@@ -69,10 +72,7 @@ function classifyHttpFailure(
   return { kind: 'client', retryable: false, uncertain: false };
 }
 
-function retryDelayMs(attempt: number, retryAfterSec?: number): number {
-  if (retryAfterSec && retryAfterSec > 0) {
-    return Math.min(retryAfterSec * 1000, 8_000);
-  }
+function retryDelayMs(attempt: number): number {
   return attempt * 500;
 }
 
@@ -113,6 +113,13 @@ async function sendTelegramOnce(
     }
 
     const classified = classifyHttpFailure(response.status, data?.error_code);
+    const retryAfterSec = data?.parameters?.retry_after;
+    const retryAfterMs =
+      classified.kind === 'rate_limit' &&
+      typeof retryAfterSec === 'number' &&
+      retryAfterSec > 0
+        ? retryAfterSec * 1000
+        : undefined;
 
     return {
       ok: false,
@@ -121,10 +128,7 @@ async function sendTelegramOnce(
       retryable: classified.retryable,
       uncertain: classified.uncertain,
       status: response.status,
-      retryAfterMs:
-        classified.kind === 'rate_limit' && data?.parameters?.retry_after
-          ? Math.min(data.parameters.retry_after * 1000, 8_000)
-          : undefined,
+      retryAfterMs,
     };
   } catch (err) {
     const timeout = err instanceof Error && err.name === 'AbortError';
@@ -189,6 +193,8 @@ export async function notifyTelegram(
     uncertain: true,
   };
 
+  const startedAt = Date.now();
+
   for (let attempt = 1; attempt <= TELEGRAM_MAX_ATTEMPTS; attempt++) {
     const result = await sendTelegramOnce(token, chatId, safeText);
     last = result;
@@ -211,6 +217,7 @@ export async function notifyTelegram(
       status: result.status ?? null,
       retryable: result.retryable,
       uncertain: result.uncertain,
+      retryAfterMs: result.retryAfterMs ?? null,
     });
 
     // Timeout/network may have reached Telegram: do not retry blindly.
@@ -218,7 +225,19 @@ export async function notifyTelegram(
       return result;
     }
 
-    await sleep(result.retryAfterMs || retryDelayMs(attempt));
+    const waitMs = result.retryAfterMs ?? retryDelayMs(attempt);
+    const elapsed = Date.now() - startedAt;
+    if (waitMs > TELEGRAM_RETRY_BUDGET_MS - elapsed) {
+      logTelegramEvent('retry_deferred', {
+        channel,
+        leadId,
+        waitMs,
+        budgetMs: TELEGRAM_RETRY_BUDGET_MS,
+      });
+      return { ...result, deferred: true, retryAfterMs: waitMs };
+    }
+
+    await sleep(waitMs);
   }
 
   return last;

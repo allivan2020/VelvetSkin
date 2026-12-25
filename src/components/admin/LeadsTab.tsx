@@ -29,6 +29,7 @@ interface Lead {
     lead?: NotifyPartState;
     agent?: NotifyPartState;
   };
+  notifyResolvedAt?: string | null;
 }
 
 function notifyLabel(status?: NotifyStatus): string {
@@ -40,16 +41,27 @@ function notifyLabel(status?: NotifyStatus): string {
 }
 
 function leadNotifyProblem(lead: Lead): boolean {
+  if (lead.notifyResolvedAt) return false;
   const leadStatus = lead.notify?.lead?.status;
   const agentStatus = lead.notify?.agent?.status;
   if (!leadStatus && !agentStatus) return false;
   return leadStatus !== 'sent' || agentStatus !== 'sent';
 }
 
+function leadHasUnknown(lead: Lead): boolean {
+  return (
+    lead.notify?.lead?.status === 'unknown' ||
+    lead.notify?.agent?.status === 'unknown'
+  );
+}
+
 export default function LeadsTab() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
   const [resendingId, setResendingId] = useState<string | null>(null);
+  const [confirmUnknownLead, setConfirmUnknownLead] = useState<Lead | null>(
+    null,
+  );
 
   const [actionModal, setActionModal] = useState<{
     isOpen: boolean;
@@ -138,14 +150,22 @@ export default function LeadsTab() {
     }
   };
 
-  const handleResend = async (lead: Lead) => {
+  const handleResend = async (lead: Lead, confirmDuplicateRisk = false) => {
     if (resendingId) return;
+    if (leadHasUnknown(lead) && !confirmDuplicateRisk) {
+      setConfirmUnknownLead(lead);
+      return;
+    }
     setResendingId(lead._id);
     try {
       const res = await fetch('/api/admin/leads/notify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: lead._id }),
+        body: JSON.stringify({
+          id: lead._id,
+          action: 'resend',
+          confirmDuplicateRisk,
+        }),
       });
       if (!res.ok) throw new Error();
       const data = (await res.json()) as {
@@ -162,6 +182,21 @@ export default function LeadsTab() {
       toast.error('Не вдалося повторити відправку');
     } finally {
       setResendingId(null);
+    }
+  };
+
+  const handleResolveIncident = async (lead: Lead) => {
+    try {
+      const res = await fetch('/api/admin/leads/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: lead._id, action: 'resolve' }),
+      });
+      if (!res.ok) throw new Error();
+      toast.success('Проблему доставки закрито');
+      await fetchLeads();
+    } catch {
+      toast.error('Не вдалося закрити проблему доставки');
     }
   };
 
@@ -211,6 +246,20 @@ export default function LeadsTab() {
         isDanger={true}
         onCancel={closeModal}
         onConfirm={handleDelete}
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(confirmUnknownLead)}
+        title="Повторити невідому доставку"
+        message="Результат попередньої відправки невідомий. Повтор може створити дубль у Telegram. Підтвердіть, що перевірили чат і приймаєте цей ризик."
+        confirmText="Так, повторити"
+        isDanger={true}
+        onCancel={() => setConfirmUnknownLead(null)}
+        onConfirm={() => {
+          const lead = confirmUnknownLead;
+          setConfirmUnknownLead(null);
+          if (lead) void handleResend(lead, true);
+        }}
       />
 
       {/* Новая модалка ТОЛЬКО для принятия */}
@@ -298,16 +347,25 @@ export default function LeadsTab() {
                         Перевірте Telegram перед повторною відправкою.
                       </p>
                     ) : null}
-                    <button
-                      type="button"
-                      onClick={() => handleResend(lead)}
-                      disabled={resendingId === lead._id}
-                      className="mt-2 text-xs font-bold text-amber-900 underline disabled:opacity-60"
-                    >
-                      {resendingId === lead._id
-                        ? 'Надсилання...'
-                        : 'Повторити недоставлене'}
-                    </button>
+                    <div className="mt-2 flex flex-wrap gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleResend(lead)}
+                        disabled={resendingId === lead._id}
+                        className="text-xs font-bold text-amber-900 underline disabled:opacity-60"
+                      >
+                        {resendingId === lead._id
+                          ? 'Надсилання...'
+                          : 'Повторити недоставлене'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveIncident(lead)}
+                        className="text-xs font-bold text-amber-900 underline"
+                      >
+                        Закрити без повторної відправки
+                      </button>
+                    </div>
                   </div>
                 )}
 

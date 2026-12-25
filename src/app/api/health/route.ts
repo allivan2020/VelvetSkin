@@ -3,23 +3,28 @@ import { getHealthSnapshot } from '@/lib/monitor';
 
 export const dynamic = 'force-dynamic';
 
-async function healthResponse() {
+async function readHealth() {
   try {
-    const snapshot = await getHealthSnapshot();
-    return NextResponse.json(snapshot, { status: snapshot.ok ? 200 : 503 });
+    return await getHealthSnapshot();
   } catch {
-    return NextResponse.json(
-      { ok: false, db: false },
-      { status: 503 },
-    );
+    return {
+      ok: false,
+      db: false,
+      remindersCron: 'pending' as const,
+      busySyncCron: 'pending' as const,
+      digest: 'pending' as const,
+      telegramDelivery: 'degraded' as const,
+      failedCount: 0,
+    };
   }
 }
 
 export async function GET() {
-  return healthResponse();
+  const snapshot = await readHealth();
+  return NextResponse.json(snapshot, { status: snapshot.ok ? 200 : 503 });
 }
 
 export async function HEAD() {
-  const snapshot = await getHealthSnapshot();
+  const snapshot = await readHealth();
   return new NextResponse(null, { status: snapshot.ok ? 200 : 503 });
 }

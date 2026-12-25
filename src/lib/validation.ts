@@ -28,6 +28,8 @@ export const patchLeadSchema = z.object({
 export const resendLeadNotifySchema = z.object({
   id: objectIdSchema,
   part: z.enum(['lead', 'agent']).optional(),
+  action: z.enum(['resend', 'resolve']).optional(),
+  confirmDuplicateRisk: z.boolean().optional(),
 });
 
 export const createReviewSchema = z.object({

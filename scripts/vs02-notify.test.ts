@@ -9,15 +9,17 @@ type TelegramMode =
   | 'ok'
   | '401'
   | '429'
+  | '429-long'
   | '500'
   | 'timeout'
   | 'partial'
   | 'recover';
 
+let healthcheckStatus = 200;
+
 let telegramMode: TelegramMode = 'ok';
 let telegramCalls: { text: string }[] = [];
 let recoverAfter = 0;
-let leadSendCount = 0;
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -38,12 +40,14 @@ function installFetchMock() {
       return jsonResponse(401, { error: { message: 'mock' } });
     }
 
+    if (url.includes('hc-ping.test')) {
+      return jsonResponse(healthcheckStatus, { ok: healthcheckStatus < 400 });
+    }
+
     if (url.includes('api.telegram.org')) {
       const body = JSON.parse(String(init?.body || '{}')) as { text?: string };
       const text = body.text || '';
       telegramCalls.push({ text });
-
-      if (text.includes('НОВА ЗАЯВКА')) leadSendCount += 1;
 
       if (telegramMode === 'timeout') {
         const err = new Error('aborted');
@@ -65,6 +69,15 @@ function installFetchMock() {
           error_code: 429,
           description: 'Too Many Requests',
           parameters: { retry_after: 0 },
+        });
+      }
+
+      if (telegramMode === '429-long') {
+        return jsonResponse(429, {
+          ok: false,
+          error_code: 429,
+          description: 'Too Many Requests',
+          parameters: { retry_after: 30 },
         });
       }
 
@@ -135,19 +148,28 @@ async function main() {
   process.env.TURNSTILE_SECRET_KEY = 'test-turnstile';
   process.env.TELEGRAM_TIMEOUT_MS = '40';
   process.env.GROQ_API_KEY = 'test-dummy-key';
+  process.env.MONITOR_ALERT_COOLDOWN_MS = '40';
 
   installFetchMock();
 
   const { createPublicLead } = await import('../src/lib/create-lead');
   const {
     deliverLeadNotifications,
+    deliverLeadPart,
     resendLeadNotifications,
     retryPendingLeadNotifications,
+    resolveNotifyIncident,
+    finishNotifyClaim,
     emptyNotifyPart,
   } = await import('../src/lib/lead-notify');
   const { sendMasterDigestTelegram } = await import('../src/lib/reminders');
-  const { evaluateMonitorAndNotify, getHealthSnapshot } =
-    await import('../src/lib/monitor');
+  const {
+    evaluateMonitorAndNotify,
+    getHealthSnapshot,
+    recordCronStart,
+    recordCronFinish,
+    pingHealthcheck,
+  } = await import('../src/lib/monitor');
   const Lead = (await import('../src/models/Lead')).default;
   const AppSettings = (await import('../src/models/AppSettings')).default;
   const connectToDatabase = (await import('../src/lib/mongodb')).default;
@@ -157,9 +179,9 @@ async function main() {
 
   async function run(name: string, fn: () => Promise<void>) {
     telegramCalls = [];
-    leadSendCount = 0;
     recoverAfter = 0;
     telegramMode = 'ok';
+    healthcheckStatus = 200;
     await Lead.deleteMany({});
     await AppSettings.deleteMany({});
     try {
@@ -418,6 +440,319 @@ async function main() {
       'uncertain frozen send not retried',
     );
     assert(after?.notify?.agent?.status === 'sent', 'other pending part sent');
+  });
+
+  await run('F1 retry queue is not starved by permanent failures', async () => {
+    for (let i = 0; i < 20; i++) {
+      await Lead.create({
+        name: `Old ${i}`,
+        contact: '12345',
+        status: 'Новий',
+        createdAt: new Date(Date.now() - 60_000 - i),
+        notifyLeadText: `НОВА ЗАЯВКА old ${i}`,
+        notifyAgentText: `Асистент CRM old ${i}`,
+        notify: {
+          lead: {
+            ...emptyNotifyPart(),
+            status: 'failed',
+            retryable: false,
+            attempts: 1,
+            lastKind: 'unauthorized',
+          },
+          agent: {
+            ...emptyNotifyPart(),
+            status: 'failed',
+            retryable: true,
+            attempts: 6,
+            lastKind: 'server',
+          },
+        },
+      });
+    }
+    const fresh = await Lead.create({
+      name: 'Fresh',
+      contact: '12345',
+      status: 'Новий',
+      createdAt: new Date(),
+      notifyLeadText: 'НОВА ЗАЯВКА fresh',
+      notifyAgentText: 'Асистент CRM fresh',
+      notify: { lead: emptyNotifyPart(), agent: emptyNotifyPart() },
+    });
+    telegramCalls = [];
+    await retryPendingLeadNotifications();
+    const after = await Lead.findById(fresh._id).lean();
+    assert(after?.notify?.lead?.status === 'sent', 'fresh lead processed');
+    assert(after?.notify?.agent?.status === 'sent', 'fresh agent processed');
+  });
+
+  await run('F2 stale worker cannot overwrite a newer claim', async () => {
+    const created = await Lead.create({
+      name: 'Claim',
+      contact: '12345',
+      notifyLeadText: 'НОВА ЗАЯВКА claim',
+      notifyAgentText: 'Асистент CRM claim',
+      notify: {
+        lead: {
+          ...emptyNotifyPart(),
+          status: 'sending',
+          claimId: 'new-claim',
+          lockUntil: new Date(Date.now() + 30_000),
+        },
+        agent: { ...emptyNotifyPart(), status: 'sent', sentAt: new Date() },
+      },
+    });
+    const stale = await finishNotifyClaim(String(created._id), 'lead', 'old-claim', {
+      status: 'failed',
+      lastKind: 'server',
+      lastError: 'server',
+      retryable: true,
+    });
+    assert(stale === false, 'stale finish ignored');
+    const after = await Lead.findById(created._id).lean();
+    assert(after?.notify?.lead?.status === 'sending', 'new claim stays sending');
+    assert(after?.notify?.lead?.claimId === 'new-claim', 'new claim id kept');
+  });
+
+  await run('F2 stale worker cannot overwrite sent', async () => {
+    const created = await Lead.create({
+      name: 'Sent',
+      contact: '12345',
+      notifyLeadText: 'НОВА ЗАЯВКА sent',
+      notifyAgentText: 'Асистент CRM sent',
+      notify: {
+        lead: {
+          ...emptyNotifyPart(),
+          status: 'sent',
+          claimId: null,
+          sentAt: new Date(),
+        },
+        agent: { ...emptyNotifyPart(), status: 'sent', sentAt: new Date() },
+      },
+    });
+    const stale = await finishNotifyClaim(String(created._id), 'lead', 'old-claim', {
+      status: 'failed',
+      lastKind: 'server',
+      lastError: 'server',
+      retryable: true,
+    });
+    assert(stale === false, 'stale finish ignored after sent');
+    const after = await Lead.findById(created._id).lean();
+    assert(after?.notify?.lead?.status === 'sent', 'sent preserved');
+  });
+
+  await run('F2 concurrent manual and auto send once', async () => {
+    const created = await Lead.create({
+      name: 'Race',
+      contact: '12345',
+      status: 'Новий',
+      notifyLeadText: 'НОВА ЗАЯВКА race',
+      notifyAgentText: 'Асистент CRM race',
+      notify: { lead: emptyNotifyPart(), agent: emptyNotifyPart() },
+    });
+    telegramCalls = [];
+    await Promise.all([
+      deliverLeadPart(String(created._id), 'lead', 'auto'),
+      deliverLeadPart(String(created._id), 'lead', 'manual'),
+    ]);
+    const leadMsgs = telegramCalls.filter((c) =>
+      c.text.includes('НОВА ЗАЯВКА race'),
+    ).length;
+    assert(leadMsgs === 1, `concurrent lead sends ${leadMsgs}`);
+  });
+
+  await run('F2 unknown requires explicit confirmation', async () => {
+    const created = await Lead.create({
+      name: 'Unknown',
+      contact: '12345',
+      notifyLeadText: 'НОВА ЗАЯВКА unknown',
+      notifyAgentText: 'Асистент CRM unknown',
+      notify: {
+        lead: { ...emptyNotifyPart(), status: 'unknown', lastKind: 'timeout' },
+        agent: { ...emptyNotifyPart(), status: 'sent', sentAt: new Date() },
+      },
+    });
+    telegramCalls = [];
+    const blocked = await resendLeadNotifications(String(created._id));
+    assert(blocked.lead?.skipped === 'confirm_required', 'unknown blocked');
+    assert(
+      telegramCalls.filter((c) => c.text.includes('НОВА ЗАЯВКА')).length === 0,
+      'no send without confirm',
+    );
+    telegramMode = 'ok';
+    await resendLeadNotifications(String(created._id), undefined, {
+      confirmDuplicateRisk: true,
+    });
+    const after = await Lead.findById(created._id).lean();
+    assert(after?.notify?.lead?.status === 'sent', 'confirmed unknown resent');
+  });
+
+  await run('F2 retry_after longer than budget is deferred', async () => {
+    telegramMode = '429-long';
+    const res = await createPublicLead(leadRequest('10.0.0.10'));
+    const body = (await res.json()) as { id?: string };
+    const lead = await Lead.findById(body.id).lean();
+    const leadAttempts = telegramCalls.filter((c) =>
+      c.text.includes('НОВА ЗАЯВКА'),
+    ).length;
+    assert(leadAttempts === 1, `no early retry, got ${leadAttempts}`);
+    assert(lead?.notify?.lead?.status === 'failed', 'deferred failed');
+    assert(lead?.notify?.lead?.nextRetryAt, 'nextRetryAt stored');
+    telegramCalls = [];
+    await retryPendingLeadNotifications();
+    assert(
+      telegramCalls.filter((c) => c.text.includes('НОВА ЗАЯВКА')).length === 0,
+      'retry waits for nextRetryAt',
+    );
+  });
+
+  await run('F3 busy-sync failure marks health 503', async () => {
+    await AppSettings.create({
+      key: 'default',
+      personalIcsUrl: 'https://example.test/calendar.ics',
+      monitorArmedAt: new Date(),
+    });
+    await recordCronStart('busySync');
+    await recordCronFinish('busySync', { ok: false, error: 'sync_failed' });
+    const health = await getHealthSnapshot();
+    assert(health.busySyncCron === 'failed', 'busy-sync failed');
+    assert(health.ok === false, 'health degraded after busy-sync 502');
+  });
+
+  await run('F3 hung cron is unhealthy', async () => {
+    await AppSettings.create({
+      key: 'default',
+      monitorArmedAt: new Date(),
+      remindersCronStartedAt: new Date(Date.now() - 20 * 60 * 1000),
+      remindersCronLastAttemptAt: new Date(Date.now() - 20 * 60 * 1000),
+      remindersCronLastResult: 'running',
+    });
+    const health = await getHealthSnapshot();
+    assert(health.remindersCron === 'hung', 'hung cron detected');
+    assert(health.ok === false, 'hung cron is 503');
+  });
+
+  await run('F3 cron crash after start is visible', async () => {
+    await recordCronStart('reminders');
+    await recordCronFinish('reminders', { ok: false, error: 'cron_failed' });
+    const health = await getHealthSnapshot();
+    assert(health.remindersCron === 'failed', 'crash recorded as failed');
+    assert(health.ok === false, 'health 503 after crash');
+  });
+
+  await run('F3 missing first heartbeat after initial wait', async () => {
+    await AppSettings.create({
+      key: 'default',
+      monitorArmedAt: new Date(Date.now() - 40 * 60 * 60 * 1000),
+    });
+    const health = await getHealthSnapshot();
+    assert(health.remindersCron === 'missing', 'first heartbeat missing');
+    assert(health.ok === false, 'health 503 without first run');
+  });
+
+  await run('F3 health recovers after successful cron', async () => {
+    await recordCronStart('reminders');
+    await recordCronFinish('reminders', { ok: false, error: 'cron_failed' });
+    let health = await getHealthSnapshot();
+    assert(health.ok === false, 'failed before recovery');
+    await recordCronStart('reminders');
+    await recordCronFinish('reminders', { ok: true });
+    health = await getHealthSnapshot();
+    assert(health.remindersCron === 'ok', 'cron recovered');
+    assert(health.ok === true, 'health recovered');
+  });
+
+  await run('F3 healthcheck HTTP 500 is a failed ping', async () => {
+    process.env.HEALTHCHECKS_REMINDERS_URL = 'https://hc-ping.test/uuid';
+    healthcheckStatus = 500;
+    const ping = await pingHealthcheck('HEALTHCHECKS_REMINDERS_URL', true);
+    assert(ping.ok === false, 'healthcheck 500 not treated as success');
+    delete process.env.HEALTHCHECKS_REMINDERS_URL;
+  });
+
+  await run('F4 resolved incident restores health', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.11'));
+    const body = (await res.json()) as { id?: string };
+    let health = await getHealthSnapshot();
+    assert(health.ok === false, 'failed delivery degrades health');
+    await Lead.updateOne(
+      { _id: body.id },
+      { $set: { status: 'Конвертовано' } },
+    );
+    await resolveNotifyIncident(String(body.id));
+    const lead = await Lead.findById(body.id).lean();
+    assert(lead?.notify?.lead?.status === 'failed', 'factual failed kept');
+    assert(lead?.notifyResolvedAt, 'incident closed');
+    health = await getHealthSnapshot();
+    assert(health.failedCount === 0, 'resolved incident not counted');
+    assert(health.ok === true, 'health restored');
+    telegramCalls = [];
+    telegramMode = 'ok';
+    await retryPendingLeadNotifications();
+    assert(telegramCalls.length === 0, 'processed lead not auto-sent');
+  });
+
+  await run('F5 parallel alerts send once', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.12'));
+    await res.json();
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorState: 'ok',
+          monitorFingerprint: 'ok',
+          monitorLastAlertKey: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+    telegramCalls = [];
+    telegramMode = 'ok';
+    await Promise.all([
+      evaluateMonitorAndNotify(),
+      evaluateMonitorAndNotify(),
+      evaluateMonitorAndNotify(),
+    ]);
+    const alerts = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(alerts === 1, `parallel alerts ${alerts}`);
+  });
+
+  await run('F5 failed alert is not treated as delivered', async () => {
+    telegramMode = '500';
+    const res = await createPublicLead(leadRequest('10.0.0.13'));
+    await res.json();
+    await AppSettings.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          monitorLastAlertKey: 'ok',
+          monitorFingerprint: 'ok',
+          monitorAlertFailCount: 0,
+          monitorLastAlertAttemptAt: null,
+        },
+      },
+    );
+    telegramMode = '500';
+    await evaluateMonitorAndNotify();
+    let settings = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(settings?.monitorLastAlertKey === 'ok', 'failed alert not stored as delivered');
+    telegramMode = 'ok';
+    telegramCalls = [];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await evaluateMonitorAndNotify();
+    const alerts = telegramCalls.filter((c) =>
+      c.text.includes('збій сповіщень'),
+    ).length;
+    assert(alerts === 1, 'alert retried after channel recovery');
+    settings = await AppSettings.findOne({ key: 'default' }).lean();
+    assert(
+      settings?.monitorLastAlertKey && settings.monitorLastAlertKey !== 'ok',
+      'successful retry stored',
+    );
   });
 
   await mongoose.disconnect();

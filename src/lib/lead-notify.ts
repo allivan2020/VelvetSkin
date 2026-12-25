@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import Lead from '@/models/Lead';
 import {
   logTelegramEvent,
@@ -25,16 +26,21 @@ export type NotifyPartState = {
   lastAttemptAt: Date | null;
   sentAt: Date | null;
   lockUntil: Date | null;
+  claimId: string | null;
+  nextRetryAt: Date | null;
 };
 
+export const MAX_AUTO_ATTEMPTS = 6;
 const LOCK_MS = 45_000;
-const MAX_AUTO_ATTEMPTS = 6;
 const AUTO_RETRY_LIMIT = 20;
+const OPEN_LEAD_STATUSES = ['Новий', 'В роботі'];
 
 type LeadNotifyDoc = {
   _id: unknown;
+  status?: string;
   notifyLeadText?: string;
   notifyAgentText?: string;
+  notifyResolvedAt?: Date | null;
   notify?: {
     lead?: Partial<NotifyPartState>;
     agent?: Partial<NotifyPartState>;
@@ -51,6 +57,8 @@ export function emptyNotifyPart(): NotifyPartState {
     lastAttemptAt: null,
     sentAt: null,
     lockUntil: null,
+    claimId: null,
+    nextRetryAt: null,
   };
 }
 
@@ -67,6 +75,44 @@ function isLockActive(lockUntil: Date | string | null | undefined, now: Date) {
   return new Date(lockUntil).getTime() > now.getTime();
 }
 
+function openLeadFilter() {
+  return {
+    notifyResolvedAt: null,
+    $or: [
+      { status: { $in: OPEN_LEAD_STATUSES } },
+      { status: { $exists: false } },
+      { status: null },
+    ],
+  };
+}
+
+function eligiblePartFilter(part: NotifyPart, now: Date) {
+  const text = textField(part);
+  return {
+    [text]: { $nin: [null, ''] },
+    $or: [
+      {
+        [`notify.${part}.status`]: 'pending',
+        [`notify.${part}.attempts`]: { $lt: MAX_AUTO_ATTEMPTS },
+      },
+      {
+        [`notify.${part}.status`]: 'failed',
+        [`notify.${part}.retryable`]: true,
+        [`notify.${part}.attempts`]: { $lt: MAX_AUTO_ATTEMPTS },
+      },
+    ],
+    $and: [
+      {
+        $or: [
+          { [`notify.${part}.nextRetryAt`]: null },
+          { [`notify.${part}.nextRetryAt`]: { $exists: false } },
+          { [`notify.${part}.nextRetryAt`]: { $lte: now } },
+        ],
+      },
+    ],
+  };
+}
+
 async function expireStaleLocks(now = new Date()) {
   for (const part of NOTIFY_PARTS) {
     await Lead.updateMany(
@@ -81,51 +127,116 @@ async function expireStaleLocks(now = new Date()) {
           [`notify.${part}.lastKind`]: 'timeout',
           [`notify.${part}.lastError`]: 'delivery_uncertain',
           [`notify.${part}.lockUntil`]: null,
+          [`notify.${part}.claimId`]: null,
         },
       },
     );
   }
 }
 
+function autoClaimFilter(leadId: string, part: NotifyPart, now: Date) {
+  return {
+    _id: leadId,
+    ...openLeadFilter(),
+    [textField(part)]: { $nin: [null, ''] },
+    $and: [
+      {
+        $or: [
+          {
+            [`notify.${part}.status`]: 'pending',
+            [`notify.${part}.attempts`]: { $lt: MAX_AUTO_ATTEMPTS },
+          },
+          {
+            [`notify.${part}.status`]: 'failed',
+            [`notify.${part}.retryable`]: true,
+            [`notify.${part}.attempts`]: { $lt: MAX_AUTO_ATTEMPTS },
+          },
+        ],
+      },
+      {
+        $or: [
+          { [`notify.${part}.nextRetryAt`]: null },
+          { [`notify.${part}.nextRetryAt`]: { $exists: false } },
+          { [`notify.${part}.nextRetryAt`]: { $lte: now } },
+        ],
+      },
+      {
+        $or: [
+          { [`notify.${part}.lockUntil`]: null },
+          { [`notify.${part}.lockUntil`]: { $exists: false } },
+          { [`notify.${part}.lockUntil`]: { $lte: now } },
+        ],
+      },
+    ],
+  };
+}
+
+function manualClaimFilter(
+  leadId: string,
+  part: NotifyPart,
+  now: Date,
+  confirmDuplicateRisk: boolean,
+) {
+  const allowed: NotifyStatus[] = confirmDuplicateRisk
+    ? ['pending', 'failed', 'unknown']
+    : ['pending', 'failed'];
+
+  return {
+    _id: leadId,
+    notifyResolvedAt: null,
+    [`notify.${part}.status`]: { $in: allowed },
+    $or: [
+      { [`notify.${part}.lockUntil`]: null },
+      { [`notify.${part}.lockUntil`]: { $exists: false } },
+      { [`notify.${part}.lockUntil`]: { $lte: now } },
+    ],
+  };
+}
+
 async function claimPart(
   leadId: string,
   part: NotifyPart,
-  allowed: NotifyStatus[],
-): Promise<LeadNotifyDoc | null> {
+  mode: 'auto' | 'manual',
+  confirmDuplicateRisk: boolean,
+): Promise<(LeadNotifyDoc & { claimId: string }) | null> {
   const now = new Date();
   const lockUntil = new Date(now.getTime() + LOCK_MS);
+  const claimId = randomUUID();
+  const filter =
+    mode === 'auto'
+      ? autoClaimFilter(leadId, part, now)
+      : manualClaimFilter(leadId, part, now, confirmDuplicateRisk);
 
   const claimed = await Lead.findOneAndUpdate(
-    {
-      _id: leadId,
-      [`notify.${part}.status`]: { $in: allowed },
-      $or: [
-        { [`notify.${part}.lockUntil`]: null },
-        { [`notify.${part}.lockUntil`]: { $exists: false } },
-        { [`notify.${part}.lockUntil`]: { $lte: now } },
-      ],
-    },
+    filter,
     {
       $set: {
         [`notify.${part}.status`]: 'sending',
         [`notify.${part}.lockUntil`]: lockUntil,
         [`notify.${part}.lastAttemptAt`]: now,
+        [`notify.${part}.claimId`]: claimId,
       },
       $inc: { [`notify.${part}.attempts`]: 1 },
     },
     { returnDocument: 'after' },
   ).lean();
 
-  return claimed as LeadNotifyDoc | null;
+  if (!claimed) return null;
+  return { ...(claimed as LeadNotifyDoc), claimId };
 }
 
-async function finishPart(
+export async function finishNotifyClaim(
   leadId: string,
   part: NotifyPart,
+  claimId: string,
   update: Partial<NotifyPartState>,
 ) {
-  await Lead.updateOne(
-    { _id: leadId },
+  const result = await Lead.updateOne(
+    {
+      _id: leadId,
+      [`notify.${part}.status`]: 'sending',
+      [`notify.${part}.claimId`]: claimId,
+    },
     {
       $set: {
         [`notify.${part}.status`]: update.status,
@@ -134,19 +245,28 @@ async function finishPart(
         [`notify.${part}.retryable`]: Boolean(update.retryable),
         [`notify.${part}.sentAt`]: update.sentAt ?? null,
         [`notify.${part}.lockUntil`]: null,
+        [`notify.${part}.claimId`]: null,
+        [`notify.${part}.nextRetryAt`]: update.nextRetryAt ?? null,
         [`notify.${part}.lastAttemptAt`]: new Date(),
       },
     },
   );
+  return result.modifiedCount === 1;
 }
 
-function failState(kind: TelegramFailKind | string, uncertain: boolean, retryable: boolean) {
+function failState(
+  kind: TelegramFailKind | string,
+  uncertain: boolean,
+  retryable: boolean,
+  nextRetryAt: Date | null = null,
+) {
   if (uncertain) {
     return {
       status: 'unknown' as const,
       lastKind: kind,
       lastError: 'delivery_uncertain',
       retryable: false,
+      nextRetryAt: null,
     };
   }
   return {
@@ -154,6 +274,7 @@ function failState(kind: TelegramFailKind | string, uncertain: boolean, retryabl
     lastKind: kind,
     lastError: kind,
     retryable,
+    nextRetryAt,
   };
 }
 
@@ -161,6 +282,7 @@ export async function deliverLeadPart(
   leadId: string,
   part: NotifyPart,
   mode: 'auto' | 'manual',
+  options?: { confirmDuplicateRisk?: boolean },
 ): Promise<{
   ok: boolean;
   skipped?: string;
@@ -173,10 +295,15 @@ export async function deliverLeadPart(
   if (!hasTrackedNotify(current)) {
     return { ok: false, skipped: 'legacy' };
   }
+  if (current.notifyResolvedAt) {
+    return { ok: false, skipped: 'resolved' };
+  }
 
   const state = current.notify?.[part];
   if (!state?.status) return { ok: false, skipped: 'legacy' };
-  if (state.status === 'sent') return { ok: true, skipped: 'already_sent', status: 'sent' };
+  if (state.status === 'sent') {
+    return { ok: true, skipped: 'already_sent', status: 'sent' };
+  }
 
   if (state.status === 'sending' && isLockActive(state.lockUntil, new Date())) {
     return { ok: false, skipped: 'in_progress', status: 'sending' };
@@ -192,14 +319,28 @@ export async function deliverLeadPart(
     if ((state.attempts || 0) >= MAX_AUTO_ATTEMPTS) {
       return { ok: false, skipped: 'max_attempts', status: state.status };
     }
+    if (
+      state.nextRetryAt &&
+      new Date(state.nextRetryAt).getTime() > Date.now()
+    ) {
+      return { ok: false, skipped: 'retry_wait', status: state.status };
+    }
   }
 
-  const allowed: NotifyStatus[] =
-    mode === 'manual'
-      ? ['pending', 'failed', 'unknown', 'sending']
-      : ['pending', 'failed', 'sending'];
+  if (
+    mode === 'manual' &&
+    state.status === 'unknown' &&
+    !options?.confirmDuplicateRisk
+  ) {
+    return { ok: false, skipped: 'confirm_required', status: 'unknown' };
+  }
 
-  const claimed = await claimPart(leadId, part, allowed);
+  const claimed = await claimPart(
+    leadId,
+    part,
+    mode,
+    Boolean(options?.confirmDuplicateRisk),
+  );
   if (!claimed) {
     const latest = (await Lead.findById(leadId).lean()) as LeadNotifyDoc | null;
     const latestStatus = latest?.notify?.[part]?.status;
@@ -211,7 +352,7 @@ export async function deliverLeadPart(
 
   const text = String(claimed[textField(part)] || '').trim();
   if (!text) {
-    await finishPart(leadId, part, {
+    await finishNotifyClaim(leadId, part, claimed.claimId, {
       status: 'failed',
       lastKind: 'empty_message',
       lastError: 'empty_message',
@@ -222,19 +363,50 @@ export async function deliverLeadPart(
 
   const result = await notifyTelegram(text, { channel: part, leadId });
   if (result.ok) {
-    await finishPart(leadId, part, {
+    const finished = await finishNotifyClaim(leadId, part, claimed.claimId, {
       status: 'sent',
       lastKind: 'ok',
       lastError: '',
       retryable: false,
       sentAt: new Date(),
     });
+    if (!finished) {
+      logTelegramEvent('stale_claim_ignored', {
+        channel: part,
+        leadId,
+        mode,
+      });
+      const latest = (await Lead.findById(leadId).lean()) as LeadNotifyDoc | null;
+      return {
+        ok: latest?.notify?.[part]?.status === 'sent',
+        skipped: 'stale_claim',
+        status: latest?.notify?.[part]?.status,
+      };
+    }
     logTelegramEvent('lead_part_ok', { channel: part, leadId, mode });
     return { ok: true, status: 'sent' };
   }
 
-  const next = failState(result.kind, result.uncertain, result.retryable);
-  await finishPart(leadId, part, next);
+  const nextRetryAt =
+    result.retryAfterMs && result.retryAfterMs > 0
+      ? new Date(Date.now() + result.retryAfterMs)
+      : null;
+  const next = failState(
+    result.kind,
+    result.uncertain,
+    result.retryable,
+    result.deferred ? nextRetryAt : nextRetryAt,
+  );
+  const finished = await finishNotifyClaim(leadId, part, claimed.claimId, next);
+  if (!finished) {
+    logTelegramEvent('stale_claim_ignored', { channel: part, leadId, mode });
+    const latest = (await Lead.findById(leadId).lean()) as LeadNotifyDoc | null;
+    return {
+      ok: false,
+      skipped: 'stale_claim',
+      status: latest?.notify?.[part]?.status,
+    };
+  }
   logTelegramEvent('lead_part_fail', {
     channel: part,
     leadId,
@@ -255,32 +427,47 @@ export async function deliverLeadNotifications(leadId: string) {
 export async function resendLeadNotifications(
   leadId: string,
   part?: NotifyPart,
+  options?: { confirmDuplicateRisk?: boolean },
 ) {
   const parts = part ? [part] : [...NOTIFY_PARTS];
   const results: Record<string, Awaited<ReturnType<typeof deliverLeadPart>>> = {};
   for (const item of parts) {
-    results[item] = await deliverLeadPart(leadId, item, 'manual');
+    results[item] = await deliverLeadPart(leadId, item, 'manual', options);
   }
   await evaluateMonitorAndNotify();
   return results;
 }
 
+export async function resolveNotifyIncident(leadId: string) {
+  const updated = await Lead.findOneAndUpdate(
+    { _id: leadId, notifyResolvedAt: null },
+    { $set: { notifyResolvedAt: new Date() } },
+    { returnDocument: 'after' },
+  ).lean();
+  await evaluateMonitorAndNotify();
+  return updated;
+}
+
 export async function retryPendingLeadNotifications() {
   await expireStaleLocks();
+  const now = new Date();
 
   const leads = await Lead.find({
-    $or: [
+    notifyResolvedAt: null,
+    $and: [
       {
-        'notify.lead.status': { $in: ['pending', 'failed'] },
-        notifyLeadText: { $nin: [null, ''] },
+        $or: [
+          { status: { $in: OPEN_LEAD_STATUSES } },
+          { status: { $exists: false } },
+          { status: null },
+        ],
       },
       {
-        'notify.agent.status': { $in: ['pending', 'failed'] },
-        notifyAgentText: { $nin: [null, ''] },
+        $or: [eligiblePartFilter('lead', now), eligiblePartFilter('agent', now)],
       },
     ],
   })
-    .select('_id notify notifyLeadText notifyAgentText')
+    .select('_id notify notifyLeadText notifyAgentText status notifyResolvedAt')
     .sort({ createdAt: 1 })
     .limit(AUTO_RETRY_LIMIT)
     .lean();
@@ -292,8 +479,7 @@ export async function retryPendingLeadNotifications() {
     for (const part of NOTIFY_PARTS) {
       const state = lead.notify?.[part];
       if (!state?.status) continue;
-      if (state.status === 'unknown' || state.status === 'sent') continue;
-      if (state.status === 'failed' && !state.retryable) continue;
+      if (state.status !== 'pending' && state.status !== 'failed') continue;
       await deliverLeadPart(id, part, 'auto');
       attempted += 1;
     }
@@ -311,7 +497,7 @@ export function sanitizeLeadForAdmin<T extends Record<string, unknown>>(lead: T)
 }
 
 export function leadHasNotifyProblem(lead: LeadNotifyDoc): boolean {
-  if (!hasTrackedNotify(lead)) return false;
+  if (!hasTrackedNotify(lead) || lead.notifyResolvedAt) return false;
   return NOTIFY_PARTS.some((part) => {
     const status = lead.notify?.[part]?.status;
     return status && status !== 'sent';

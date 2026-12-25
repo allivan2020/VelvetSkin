@@ -5,7 +5,8 @@ import { retryPendingLeadNotifications } from '@/lib/lead-notify';
 import {
   evaluateMonitorAndNotify,
   pingHealthcheck,
-  recordCronAttempt,
+  recordCronFinish,
+  recordCronStart,
   recordDigestResult,
 } from '@/lib/monitor';
 
@@ -38,7 +39,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    await recordCronAttempt('reminders', { ok: true });
+    await recordCronStart('reminders');
     const result = await sendMasterDigestTelegram();
     await recordDigestResult({
       ok: result.ok,
@@ -46,21 +47,22 @@ export async function GET(req: NextRequest) {
     });
 
     const retry = await retryPendingLeadNotifications();
-    await evaluateMonitorAndNotify();
     await pingHealthcheck('HEALTHCHECKS_REMINDERS_URL', result.ok);
 
     if (!result.ok) {
-      await recordCronAttempt('reminders', {
+      await recordCronFinish('reminders', {
         ok: false,
         error: result.reason,
       });
+      await evaluateMonitorAndNotify();
       return NextResponse.json(
         { ok: false, reason: result.reason, retry },
         { status: 502 },
       );
     }
 
-    await recordCronAttempt('reminders', { ok: true });
+    await recordCronFinish('reminders', { ok: true });
+    await evaluateMonitorAndNotify();
     return NextResponse.json({
       ok: true,
       today: result.data.today.length,
@@ -76,7 +78,7 @@ export async function GET(req: NextRequest) {
       }),
     );
     try {
-      await recordCronAttempt('reminders', { ok: false, error: 'cron_failed' });
+      await recordCronFinish('reminders', { ok: false, error: 'cron_failed' });
       await recordDigestResult({ ok: false, error: 'cron_failed' });
       await pingHealthcheck('HEALTHCHECKS_REMINDERS_URL', false);
       await evaluateMonitorAndNotify();

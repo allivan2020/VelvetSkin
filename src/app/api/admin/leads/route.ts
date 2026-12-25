@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
-import { sanitizeLeadForAdmin } from '@/lib/lead-notify';
+import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
 
@@ -56,8 +56,12 @@ export async function PATCH(req: Request) {
     );
 
     if (!updated) return errorResponse('Заявку не знайдено', 404);
+    if (status === 'Конвертовано' || status === 'Відмова') {
+      await resolveNotifyIncident(id);
+    }
+    const fresh = await Lead.findById(id).lean();
     return NextResponse.json(
-      sanitizeLeadForAdmin(updated.toObject() as Record<string, unknown>),
+      sanitizeLeadForAdmin((fresh || updated.toObject()) as Record<string, unknown>),
     );
   } catch (e) {
     return errorResponse('Помилка оновлення', 500, e);
@@ -71,6 +75,7 @@ export async function DELETE(req: Request) {
     const idResult = objectIdSchema.safeParse(searchParams.get('id'));
     if (!idResult.success) return errorResponse('ID обов’язковий', 400);
 
+    await resolveNotifyIncident(idResult.data);
     const deleted = await Lead.findByIdAndDelete(idResult.data);
     if (!deleted) return errorResponse('Заявку не знайдено', 404);
 

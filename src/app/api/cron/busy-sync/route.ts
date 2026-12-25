@@ -7,7 +7,8 @@ import {
 import {
   evaluateMonitorAndNotify,
   pingHealthcheck,
-  recordCronAttempt,
+  recordCronFinish,
+  recordCronStart,
 } from '@/lib/monitor';
 import { retryPendingLeadNotifications } from '@/lib/lead-notify';
 
@@ -32,20 +33,21 @@ function authorizeCron(req: NextRequest): boolean {
   return secretsMatch(bearer, expected);
 }
 
-/** Hourly sync of personal iPhone/Google ICS into BusyBlock. */
+/** Daily sync of personal iPhone/Google ICS into BusyBlock. */
 export async function GET(req: NextRequest) {
   if (!authorizeCron(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   try {
-    await recordCronAttempt('busySync', { ok: true });
+    await recordCronStart('busySync');
     const settings = await getAppSettings();
     const url = settings.personalIcsUrl || '';
     if (!url) {
       await retryPendingLeadNotifications();
-      await evaluateMonitorAndNotify();
+      await recordCronFinish('busySync', { ok: true });
       await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', true);
+      await evaluateMonitorAndNotify();
       return NextResponse.json({ ok: true, skipped: true, reason: 'no_url' });
     }
 
@@ -53,7 +55,7 @@ export async function GET(req: NextRequest) {
     if (!sync.ok) {
       settings.personalIcsLastError = sync.error || 'sync failed';
       await settings.save();
-      await recordCronAttempt('busySync', {
+      await recordCronFinish('busySync', {
         ok: false,
         error: sync.error || 'sync_failed',
       });
@@ -66,7 +68,7 @@ export async function GET(req: NextRequest) {
     }
 
     await retryPendingLeadNotifications();
-    await recordCronAttempt('busySync', { ok: true });
+    await recordCronFinish('busySync', { ok: true });
     await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', true);
     await evaluateMonitorAndNotify();
     return NextResponse.json({ ok: true, count: sync.count });
@@ -79,8 +81,9 @@ export async function GET(req: NextRequest) {
       }),
     );
     try {
-      await recordCronAttempt('busySync', { ok: false, error: 'cron_failed' });
+      await recordCronFinish('busySync', { ok: false, error: 'cron_failed' });
       await pingHealthcheck('HEALTHCHECKS_BUSY_SYNC_URL', false);
+      await evaluateMonitorAndNotify();
     } catch {
       // Heartbeat write must not hide the original cron failure.
     }

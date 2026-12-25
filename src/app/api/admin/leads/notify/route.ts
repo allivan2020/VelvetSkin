@@ -3,6 +3,7 @@ import connectToDatabase from '@/lib/mongodb';
 import { errorResponse } from '@/lib/api-helpers';
 import {
   resendLeadNotifications,
+  resolveNotifyIncident,
   sanitizeLeadForAdmin,
 } from '@/lib/lead-notify';
 import { resendLeadNotifySchema } from '@/lib/validation';
@@ -17,13 +18,28 @@ export async function POST(req: Request) {
       return errorResponse('ID заявки обов’язковий', 400);
     }
 
-    const { id, part } = parsed.data;
+    const { id, part, action, confirmDuplicateRisk } = parsed.data;
     const lead = await Lead.findById(id).lean();
     if (!lead) return errorResponse('Заявку не знайдено', 404);
 
-    const results = await resendLeadNotifications(id, part);
+    if (action === 'resolve') {
+      const updated = await resolveNotifyIncident(id);
+      return NextResponse.json({
+        ok: true,
+        lead: updated
+          ? sanitizeLeadForAdmin(updated as Record<string, unknown>)
+          : sanitizeLeadForAdmin(lead as Record<string, unknown>),
+      });
+    }
+
+    const results = await resendLeadNotifications(id, part, {
+      confirmDuplicateRisk: Boolean(confirmDuplicateRisk),
+    });
     const updated = await Lead.findById(id).lean();
 
+    const confirmRequired = Object.values(results).some(
+      (item) => item.skipped === 'confirm_required',
+    );
     const skipped = Object.values(results).every(
       (item) => item.skipped === 'already_sent' || item.ok,
     );
@@ -32,7 +48,8 @@ export async function POST(req: Request) {
     );
 
     return NextResponse.json({
-      ok: skipped && !inProgress,
+      ok: skipped && !inProgress && !confirmRequired,
+      confirmRequired,
       results,
       lead: updated
         ? sanitizeLeadForAdmin(updated as Record<string, unknown>)
