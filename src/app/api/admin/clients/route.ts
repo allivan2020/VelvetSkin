@@ -7,6 +7,9 @@ import {
   objectIdSchema,
   patchClientSchema,
 } from '@/lib/validation';
+import { formatSlotUk, isFutureAppointmentSlot } from '@/lib/appointments';
+import { AcceptLeadError } from '@/lib/accept-lead';
+import { withPhoneLock } from '@/lib/phone-lock';
 
 export async function GET() {
   try {
@@ -24,7 +27,10 @@ export async function POST(req: Request) {
     const body = await req.json();
     const parsed = createClientSchema.safeParse(body);
     if (!parsed.success) {
-      return errorResponse('Невірні дані клієнта', 400);
+      return errorResponse(
+        'Невірні дані клієнта. Перевірте дату і час запису.',
+        400,
+      );
     }
 
     const {
@@ -58,43 +64,82 @@ export async function POST(req: Request) {
       }),
     };
 
-    const existingClient = await Client.findOne({ phone });
+    const result = await withPhoneLock(phone, async (session) => {
+      const existingClient = await Client.findOne({ phone }).session(session);
 
-    if (existingClient) {
-      existingClient.visits.push(newVisit);
-      if (appointmentFields.nextAppointment !== undefined) {
-        existingClient.nextAppointment = appointmentFields.nextAppointment;
+      if (
+        existingClient &&
+        (nextAppointment !== undefined || nextAppointmentTime !== undefined) &&
+        isFutureAppointmentSlot(
+          existingClient.nextAppointment,
+          existingClient.nextAppointmentTime,
+        )
+      ) {
+        throw new AcceptLeadError(
+          `У клієнта вже є майбутній запис на ${formatSlotUk(
+            String(existingClient.nextAppointment),
+            existingClient.nextAppointmentTime || '10:00',
+          )}. Календар не змінено.`,
+          409,
+          'APPOINTMENT_CONFLICT',
+          {
+            existingAppointment: {
+              date: existingClient.nextAppointment,
+              time: existingClient.nextAppointmentTime || '10:00',
+              service: existingClient.nextAppointmentService || '',
+            },
+          },
+        );
       }
-      if (appointmentFields.nextAppointmentTime !== undefined) {
-        existingClient.nextAppointmentTime =
-          appointmentFields.nextAppointmentTime;
-      }
-      if (appointmentFields.nextAppointmentService !== undefined) {
-        existingClient.nextAppointmentService =
-          appointmentFields.nextAppointmentService;
-      }
-      existingClient.updatedAt = new Date();
-      await existingClient.save();
 
-      return NextResponse.json(
-        {
-          message: 'Клієнта знайдено, історію візитів оновлено',
-          client: existingClient,
-        },
-        { status: 200 },
+      if (existingClient) {
+        existingClient.visits.push(newVisit);
+        if (appointmentFields.nextAppointment !== undefined) {
+          existingClient.nextAppointment = appointmentFields.nextAppointment;
+        }
+        if (appointmentFields.nextAppointmentTime !== undefined) {
+          existingClient.nextAppointmentTime =
+            appointmentFields.nextAppointmentTime;
+        }
+        if (appointmentFields.nextAppointmentService !== undefined) {
+          existingClient.nextAppointmentService =
+            appointmentFields.nextAppointmentService;
+        }
+        existingClient.updatedAt = new Date();
+        await existingClient.save({ session });
+        return {
+          status: 200 as const,
+          body: {
+            message: 'Клієнта знайдено, історію візитів оновлено',
+            client: existingClient,
+          },
+        };
+      }
+
+      const created = await Client.create(
+        [
+          {
+            name,
+            phone,
+            source: source || 'Сайт',
+            visits: [newVisit],
+            ...appointmentFields,
+          },
+        ],
+        { session },
       );
-    }
 
-    const newClient = await Client.create({
-      name,
-      phone,
-      source: source || 'Сайт',
-      visits: [newVisit],
-      ...appointmentFields,
+      return { status: 201 as const, body: created[0] };
     });
 
-    return NextResponse.json(newClient, { status: 201 });
+    return NextResponse.json(result.body, { status: result.status });
   } catch (e) {
+    if (e instanceof AcceptLeadError) {
+      return NextResponse.json(
+        { error: e.message, code: e.code, ...(e.extra || {}) },
+        { status: e.status },
+      );
+    }
     return errorResponse('Помилка створення або оновлення клієнта', 500, e);
   }
 }
@@ -105,7 +150,10 @@ export async function PATCH(req: Request) {
     const body = await req.json();
     const parsed = patchClientSchema.safeParse(body);
     if (!parsed.success) {
-      return errorResponse('Невірні дані оновлення', 400);
+      return errorResponse(
+        'Невірні дані оновлення. Перевірте дату і час запису.',
+        400,
+      );
     }
 
     const {

@@ -133,43 +133,66 @@ export default function LeadsTab() {
     const lead = actionModal.lead;
     if (!lead) return;
 
-    setLeads((prev) => prev.filter((l) => l._id !== lead._id));
+    const serviceStr = formatServices(lead.selections);
+    const phoneStr = lead.contact || lead.phone || 'Не вказано';
+
+    let data: {
+      error?: string;
+      alreadyAccepted?: boolean;
+      appointment?: { date?: string; time?: string; service?: string };
+      client?: { name?: string; phone?: string };
+    } = {};
+    let toasted = false;
 
     try {
-      const serviceStr = formatServices(lead.selections);
-      const phoneStr = lead.contact || lead.phone || 'Не вказано';
-
-      const res = await fetch('/api/clients', {
+      const res = await fetch('/api/admin/leads/accept', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: lead.name,
-          phone: phoneStr,
-          source: lead.type || 'Сайт',
-          service: serviceStr,
-          nextAppointment: date,
-          nextAppointmentTime: time,
-          nextAppointmentService: serviceStr,
-        }),
+        body: JSON.stringify({ id: lead._id, date, time }),
       });
+      data = (await res.json().catch(() => ({}))) as typeof data;
 
-      if (!res.ok) throw new Error('Помилка сервера');
+      if (!res.ok) {
+        const message =
+          data.error || 'Не вдалося зберегти запис. Спробуйте ще раз.';
+        toasted = true;
+        toast.error(message);
+        throw new Error(message);
+      }
+    } catch (error) {
+      if (!toasted) {
+        toast.error('Не вдалося зберегти запис. Спробуйте ще раз.');
+      }
+      throw error;
+    }
 
-      const convertRes = await fetch('/api/admin/leads', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: lead._id, status: 'Конвертовано' }),
-      });
-      if (!convertRes.ok) throw new Error('Помилка статусу ліда');
+    setLeads((prev) => prev.filter((l) => l._id !== lead._id));
+    setActionModal({ isOpen: false, type: null, lead: null });
 
-      generateAndDownloadICS(lead.name, phoneStr, serviceStr, date, time);
+    if (data.alreadyAccepted) {
+      toast.success('Заявку вже було прийнято раніше');
+      return;
+    }
 
+    const appointmentDate = data.appointment?.date || '';
+    const appointmentTime = data.appointment?.time || '';
+    if (!appointmentDate || !appointmentTime) {
+      toast.success('Запис збережено в CRM');
+      return;
+    }
+
+    try {
+      generateAndDownloadICS(
+        data.client?.name || lead.name,
+        data.client?.phone || phoneStr,
+        data.appointment?.service || serviceStr,
+        appointmentDate,
+        appointmentTime,
+      );
       toast.success('Запис збережено в CRM і календар завантажено');
     } catch {
-      toast.error('Сталася помилка');
-      fetchLeads();
-    } finally {
-      setActionModal({ isOpen: false, type: null, lead: null });
+      toast.success('Запис збережено в CRM');
+      toast.error('Не вдалося завантажити файл календаря');
     }
   };
 

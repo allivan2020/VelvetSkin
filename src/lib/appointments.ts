@@ -7,11 +7,70 @@ export type AppointmentSlot = {
 };
 
 export function isValidDateStr(date: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(date);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const [year, month, day] = date.split('-').map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  return (
+    utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day
+  );
 }
 
 export function isValidTimeStr(time: string): boolean {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(time);
+}
+
+export function localNowSlot(now = new Date()): { date: string; time: string } {
+  const date = localTodayStr(now);
+  const { hour, minute } = kyivClock(now);
+  return {
+    date,
+    time: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+  };
+}
+
+/** True when the stored Kyiv slot is still upcoming (or happening now). */
+export function isFutureAppointmentSlot(
+  date?: string | null,
+  time?: string | null,
+  now = new Date(),
+): boolean {
+  if (!date || !isValidDateStr(date)) return false;
+  const slotTime = time && isValidTimeStr(time) ? time : '10:00';
+  const current = localNowSlot(now);
+  return slotKey(date, slotTime) >= slotKey(current.date, current.time);
+}
+
+export function appointmentValidationError(
+  date?: string | null,
+  time?: string | null,
+  opts?: { allowClear?: boolean },
+): string | null {
+  const dateValue = date ?? '';
+  const timeValue = time ?? '';
+  const clearing = dateValue === '' && timeValue === '';
+  if (opts?.allowClear && clearing) return null;
+  if (dateValue === '' && opts?.allowClear && timeValue === '') return null;
+
+  if (dateValue !== '' && !isValidDateStr(dateValue)) {
+    return 'Невірна дата запису. Вкажіть реальну календарну дату.';
+  }
+  if (timeValue !== '' && !isValidTimeStr(timeValue)) {
+    return 'Невірний час запису. Вкажіть час у форматі ГГ:ХХ.';
+  }
+  if (!opts?.allowClear) {
+    if (!dateValue || !isValidDateStr(dateValue)) {
+      return 'Невірна дата запису. Вкажіть реальну календарну дату.';
+    }
+    if (!timeValue || !isValidTimeStr(timeValue)) {
+      return 'Невірний час запису. Вкажіть час у форматі ГГ:ХХ.';
+    }
+  } else if (dateValue === '' && timeValue !== '') {
+    return 'Невірна дата запису. Вкажіть реальну календарну дату.';
+  }
+  return null;
 }
 
 export function parseSlot(

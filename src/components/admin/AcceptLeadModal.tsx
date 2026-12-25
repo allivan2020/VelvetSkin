@@ -47,9 +47,8 @@ export default function AcceptLeadModal({
       await onConfirm(date, time);
       // Если все ок — родитель сам закроет модалку через isOpen,
       // либо можно вызвать onClose() здесь, если логика позволяет.
-    } catch (error) {
-      console.error('Submission failed:', error);
-      alert('Помилка при збереженні. Спробуйте ще раз.');
+    } catch {
+      // Parent already shows the Ukrainian error and keeps this form open.
     } finally {
       setIsLoading(false);
     }

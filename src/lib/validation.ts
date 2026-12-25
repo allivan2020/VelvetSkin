@@ -1,4 +1,25 @@
 import { z } from 'zod';
+import { isValidDateStr, isValidTimeStr } from '@/lib/appointments';
+
+export const appointmentDateSchema = z
+  .string()
+  .refine((value) => value === '' || isValidDateStr(value), {
+    message: 'Невірна дата запису',
+  });
+
+export const appointmentTimeSchema = z
+  .string()
+  .refine((value) => value === '' || isValidTimeStr(value), {
+    message: 'Невірний час запису',
+  });
+
+export const requiredAppointmentDateSchema = z
+  .string()
+  .refine(isValidDateStr, { message: 'Невірна дата запису' });
+
+export const requiredAppointmentTimeSchema = z
+  .string()
+  .refine(isValidTimeStr, { message: 'Невірний час запису' });
 
 export const objectIdSchema = z
   .string()
@@ -23,6 +44,12 @@ export const createLeadSchema = z.object({
 export const patchLeadSchema = z.object({
   id: objectIdSchema,
   status: leadStatusSchema,
+});
+
+export const acceptLeadSchema = z.object({
+  id: objectIdSchema,
+  date: requiredAppointmentDateSchema,
+  time: requiredAppointmentTimeSchema,
 });
 
 export const resendLeadNotifySchema = z.object({
@@ -50,27 +77,16 @@ export const createClientSchema = z.object({
   date: z.string().trim().max(50).optional(),
   service: z.string().trim().max(500).optional(),
   notes: z.string().trim().max(2000).optional(),
-  nextAppointment: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
-    .optional()
-    .or(z.literal('')),
-  nextAppointmentTime: z
-    .string()
-    .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
-    .optional()
-    .or(z.literal('')),
+  nextAppointment: appointmentDateSchema.optional(),
+  nextAppointmentTime: appointmentTimeSchema.optional(),
   nextAppointmentService: z.string().trim().max(500).optional(),
 });
 
 export const patchClientSchema = z.object({
   id: objectIdSchema,
   visits: z.array(z.unknown()).optional(),
-  nextAppointment: z
-    .string()
-    .max(100)
-    .optional(),
-  nextAppointmentTime: z.string().max(10).optional(),
+  nextAppointment: appointmentDateSchema.optional(),
+  nextAppointmentTime: appointmentTimeSchema.optional(),
   nextAppointmentService: z.string().max(500).optional(),
   generalNotes: z.string().max(5000).optional(),
 });
@@ -80,8 +96,8 @@ export const agentProposedActionSchema = z.discriminatedUnion('type', [
     type: z.literal('set_appointment'),
     clientId: objectIdSchema,
     clientName: z.string().min(1).max(100),
-    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+    date: requiredAppointmentDateSchema,
+    time: requiredAppointmentTimeSchema,
     service: z.string().max(500).optional(),
   }),
   z.object({

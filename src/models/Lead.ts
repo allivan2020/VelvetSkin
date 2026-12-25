@@ -44,6 +44,13 @@ const LeadSchema = new mongoose.Schema({
   },
   /** Owner closed the delivery incident. Part statuses stay factual. */
   notifyResolvedAt: { type: Date, default: null },
+  /** Client created or updated when the lead was accepted. */
+  convertedClientId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Client',
+    default: null,
+  },
+  acceptedAt: { type: Date, default: null },
 });
 
 export default mongoose.models.Lead || mongoose.model('Lead', LeadSchema);
