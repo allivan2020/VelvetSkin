@@ -73,7 +73,13 @@ export const resendLeadNotifySchema = z.object({
 export const createReviewSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   text: z.string().trim().min(3).max(2000),
-  source: z.string().trim().max(100).optional(),
+  captcha: z.string().min(1, 'Капча обовʼязкова'),
+  idempotencyKey: z
+    .string()
+    .regex(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      'Невірний ключ відгуку',
+    ),
 });
 
 export const patchReviewSchema = z.object({
