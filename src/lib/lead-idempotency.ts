@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
-import type { ClientSession } from 'mongoose';
+import mongoose, { type ClientSession } from 'mongoose';
+import { LEAD_READ_BUDGET_MS, withMongoAbort } from '@/lib/mongo-abort';
 import Lead from '@/models/Lead';
 import LeadIdempotency from '@/models/LeadIdempotency';
 
@@ -22,6 +23,18 @@ export type PreparedLeadPayload = {
   aiSummary: string;
   leadText: string;
   agentText: string;
+};
+
+type LeadIdempotencyRecord = {
+  _id: string;
+  payloadHash?: string;
+  claimId?: string;
+  leadId?: unknown;
+  status?: string;
+  updatedAt?: Date | string | null;
+  preparedAiSummary?: unknown;
+  preparedLeadText?: unknown;
+  preparedAgentText?: unknown;
 };
 
 export class LostIdempotencyOwnershipError extends Error {
@@ -51,24 +64,43 @@ function sleep(ms: number) {
 }
 
 function preparedFromRecord(record: {
-  preparedAiSummary?: string;
-  preparedLeadText?: string;
-  preparedAgentText?: string;
+  preparedAiSummary?: unknown;
+  preparedLeadText?: unknown;
+  preparedAgentText?: unknown;
 } | null): PreparedLeadPayload | null {
-  if (!record?.preparedLeadText || !record.preparedAgentText) return null;
+  if (
+    typeof record?.preparedLeadText !== 'string' ||
+    typeof record?.preparedAgentText !== 'string'
+  ) {
+    return null;
+  }
+  if (!record.preparedLeadText || !record.preparedAgentText) return null;
   return {
-    aiSummary: record.preparedAiSummary || '',
+    aiSummary:
+      typeof record.preparedAiSummary === 'string' ? record.preparedAiSummary : '',
     leadText: record.preparedLeadText,
     agentText: record.preparedAgentText,
   };
 }
 
 export async function findCompletedLeadByKey(key: string) {
-  const record = await LeadIdempotency.findById(key).lean();
+  // Reads are abortable. The recovery update below is a write and is not aborted.
+  const record = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
+    mongoose.connection
+      .collection<LeadIdempotencyRecord>(LeadIdempotency.collection.name)
+      .findOne({ _id: key }, { signal, maxTimeMS: LEAD_READ_BUDGET_MS }),
+  );
   if (record?.leadId && record.status === 'completed') {
     return record;
   }
-  const lead = await Lead.findOne({ idempotencyKey: key }).select('_id').lean();
+  const lead = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
+    mongoose.connection
+      .collection(Lead.collection.name)
+      .findOne(
+        { idempotencyKey: key },
+        { signal, maxTimeMS: LEAD_READ_BUDGET_MS, projection: { _id: 1 } },
+      ),
+  );
   if (!lead) return record;
   await LeadIdempotency.updateOne(
     {
@@ -85,7 +117,11 @@ export async function findCompletedLeadByKey(key: string) {
       },
     },
   );
-  const completed = await LeadIdempotency.findById(key).lean();
+  const completed = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
+    mongoose.connection
+      .collection<LeadIdempotencyRecord>(LeadIdempotency.collection.name)
+      .findOne({ _id: key }, { signal, maxTimeMS: LEAD_READ_BUDGET_MS }),
+  );
   if (completed?.status === 'completed' && completed.leadId) {
     return completed;
   }
@@ -182,11 +218,18 @@ export async function storePreparedPayload(
 }
 
 export async function readPreparedPayload(key: string, claimId: string) {
-  const record = await LeadIdempotency.findOne({
-    _id: key,
-    claimId,
-    status: 'pending',
-  }).lean();
+  const record = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
+    mongoose.connection
+      .collection<LeadIdempotencyRecord>(LeadIdempotency.collection.name)
+      .findOne(
+        {
+          _id: key,
+          claimId,
+          status: 'pending',
+        },
+        { signal, maxTimeMS: LEAD_READ_BUDGET_MS },
+      ),
+  );
   return preparedFromRecord(record);
 }
 

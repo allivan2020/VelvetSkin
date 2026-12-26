@@ -1139,7 +1139,10 @@ async function main() {
     );
     telegramMode = '401';
     telegramCalls = [];
-    await sleep(50);
+    await AppSettings.updateOne(
+      { key: 'default' },
+      { $set: { monitorLastAlertAttemptAt: new Date(Date.now() - 1_000) } },
+    );
     await evaluateMonitorAndNotify();
     const failedRetry = telegramCalls.filter((c) =>
       c.text.includes('збій сповіщень'),
@@ -1157,6 +1160,10 @@ async function main() {
 
     telegramMode = 'ok';
     telegramCalls = [];
+    await AppSettings.updateOne(
+      { key: 'default' },
+      { $set: { monitorLastAlertAttemptAt: new Date(Date.now() + 60_000) } },
+    );
     await evaluateMonitorAndNotify();
     const beforeCooldown = telegramCalls.filter((c) =>
       c.text.includes('збій сповіщень'),
@@ -1164,7 +1171,10 @@ async function main() {
     assert(beforeCooldown === 0, `no retry before cooldown, got ${beforeCooldown}`);
 
     telegramCalls = [];
-    await sleep(50);
+    await AppSettings.updateOne(
+      { key: 'default' },
+      { $set: { monitorLastAlertAttemptAt: new Date(Date.now() - 1_000) } },
+    );
     await evaluateMonitorAndNotify();
     const afterCooldown = telegramCalls.filter((c) =>
       c.text.includes('збій сповіщень'),

@@ -10,7 +10,8 @@
     "test:vs02": "tsx scripts/vs02-notify.test.ts",
     "test:vs03": "tsx scripts/vs03-accept.test.ts",
     "test:vs032": "tsx scripts/vs032-idempotency.test.ts",
-    "test:vs041": "tsx scripts/vs041-mongo.test.ts"
+    "test:vs041": "tsx scripts/vs041-mongo.test.ts",
+    "test:vs041b": "tsx scripts/vs041b-mongo.test.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

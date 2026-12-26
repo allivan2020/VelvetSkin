@@ -1,5 +1,11 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
+import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import { serializeReviewForAdmin } from '@/lib/crm-serialize';
+import {
+  isMongoUnavailableError,
+  MONGO_UNAVAILABLE_MESSAGE,
+} from '@/lib/mongo-unavailable';
 import Review from '@/models/Review';
 import { errorResponse } from '@/lib/api-helpers';
 import {
@@ -10,9 +16,20 @@ import {
 export async function GET() {
   try {
     await connectToDatabase();
-    const reviews = await Review.find({}).sort({ createdAt: -1 });
-    return NextResponse.json(reviews);
+    const reviews = await findCollectionWithAbort(
+      Review.collection.name,
+      {},
+      { sort: { createdAt: -1 } },
+    );
+    return NextResponse.json(
+      reviews.map((review) =>
+        serializeReviewForAdmin(review as Record<string, unknown>),
+      ),
+    );
   } catch (e) {
+    if (isMongoUnavailableError(e)) {
+      return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
+    }
     return errorResponse('Помилка завантаження відгуків', 500, e);
   }
 }

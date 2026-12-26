@@ -1,7 +1,14 @@
 import mongoose from 'mongoose';
 import connectToDatabase from '@/lib/mongodb';
+import {
+  LEAD_READ_BUDGET_MS,
+  mongoIsReachable,
+  withMongoAbort,
+} from '@/lib/mongo-abort';
+import { isMongoUnavailableError } from '@/lib/mongo-unavailable';
 import Lead from '@/models/Lead';
 import Client from '@/models/Client';
+import BusyBlock from '@/models/BusyBlock';
 import { generateLeadSummary } from '@/lib/groq';
 import {
   draftClientReplyUk,
@@ -9,7 +16,7 @@ import {
 } from '@/lib/appointments';
 import {
   busyBlocksToOccupied,
-  listUpcomingBusyBlocks,
+  type BusyBlockRecord,
 } from '@/lib/busy-calendar';
 import {
   errorResponse,
@@ -44,6 +51,7 @@ import { NextResponse } from 'next/server';
 const AI_SUMMARY_TIMEOUT_MS = 3_000;
 
 export const createLeadTestHooks: {
+  beforeCalendar?: () => void | Promise<void>;
   beforeSave?: () => void | Promise<void>;
   afterSave?: () => void | Promise<void>;
 } = {};
@@ -82,28 +90,46 @@ async function generateLeadSummaryWithTimeout(
 }
 
 async function loadFreeWindows() {
-  const booked = await Client.find({
-    nextAppointment: { $exists: true, $nin: [null, ''] },
-  })
-    .select('nextAppointment nextAppointmentTime')
-    .lean();
+  const budget = LEAD_READ_BUDGET_MS;
+  return withMongoAbort(budget, async (signal) => {
+    const booked = await mongoose.connection
+      .collection(Client.collection.name)
+      .find(
+        { nextAppointment: { $exists: true, $nin: [null, ''] } },
+        {
+          signal,
+          maxTimeMS: budget,
+          projection: { nextAppointment: 1, nextAppointmentTime: 1 },
+        },
+      )
+      .toArray();
 
-  let phoneOccupied: ReturnType<typeof busyBlocksToOccupied> = [];
-  try {
-    const notes = await listUpcomingBusyBlocks(80);
-    phoneOccupied = busyBlocksToOccupied(notes);
-  } catch (e) {
-    console.error('Busy blocks for free windows failed:', e);
-  }
+    const now = new Date();
+    const end = new Date(now.getTime() + 21 * 86400000);
+    const notes = await mongoose.connection
+      .collection(BusyBlock.collection.name)
+      .find(
+        {
+          source: 'personal_ics',
+          endAt: { $gte: now },
+          startAt: { $lte: end },
+        },
+        { signal, maxTimeMS: budget },
+      )
+      .sort({ startAt: 1 })
+      .limit(80)
+      .toArray();
+    const phoneOccupied = busyBlocksToOccupied(notes as BusyBlockRecord[]);
 
-  return suggestFreeWindows([
-    ...booked.map((c) => ({
-      clientId: String(c._id),
-      date: String(c.nextAppointment),
-      time: (c.nextAppointmentTime as string) || '10:00',
-    })),
-    ...phoneOccupied,
-  ]);
+    return suggestFreeWindows([
+      ...booked.map((c) => ({
+        clientId: String(c._id),
+        date: String(c.nextAppointment),
+        time: (c.nextAppointmentTime as string) || '10:00',
+      })),
+      ...phoneOccupied,
+    ]);
+  });
 }
 
 function replayResponse(leadId: unknown) {
@@ -141,15 +167,28 @@ async function prepareLeadPayload(input: {
     : '—';
 
   let freeWindows: { date: string; time: string }[] = [];
+  let calendarUnavailable = false;
   try {
+    if (createLeadTestHooks.beforeCalendar) {
+      await createLeadTestHooks.beforeCalendar();
+    }
     freeWindows = await loadFreeWindows();
   } catch (e) {
     console.error('Free windows lookup failed:', e);
+    calendarUnavailable = true;
+    freeWindows = [];
+    if (isMongoUnavailableError(e) && !(await mongoIsReachable())) {
+      const unreachable =
+        e instanceof Error ? e : new Error('MongoDB unavailable');
+      throw Object.assign(unreachable, { mongoUnreachable: true });
+    }
   }
 
-  const freeText = freeWindows.length
-    ? freeWindows.map((w) => `${w.date} ${w.time}`).join(', ')
-    : 'немає вільних орієнтирів на найближчі дні';
+  const freeText = calendarUnavailable
+    ? 'рекомендації щодо вільного часу тимчасово недоступні; попросимо клієнта написати зручний день і час'
+    : freeWindows.length
+      ? freeWindows.map((w) => `${w.date} ${w.time}`).join(', ')
+      : 'немає вільних орієнтирів на найближчі дні';
 
   const draft = draftClientReplyUk({ name, freeWindows });
 
@@ -454,7 +493,10 @@ export async function createPublicLead(req: Request) {
     });
     return NextResponse.json({ success: true, id: savedLead._id });
   } catch (error) {
-    if (keyed && idempotencyKey) {
+    const unreachable =
+      Boolean((error as { mongoUnreachable?: boolean }).mongoUnreachable) ||
+      (isMongoUnavailableError(error) && !(await mongoIsReachable()));
+    if (keyed && idempotencyKey && !unreachable) {
       const recovered = await findCompletedLeadByKey(idempotencyKey);
       const replay = replayCompletedResult(recovered, payloadHash);
       if (replay) return replay;

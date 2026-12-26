@@ -1,4 +1,6 @@
+import mongoose from 'mongoose';
 import connectToDatabase from '@/lib/mongodb';
+import { LEAD_READ_BUDGET_MS, withMongoAbort } from '@/lib/mongo-abort';
 import AppSettings from '@/models/AppSettings';
 import BusyBlock from '@/models/BusyBlock';
 import {
@@ -482,18 +484,39 @@ export async function fetchAndSyncPersonalCalendar(icsUrl: string): Promise<{
   return { ok: true, count: parsed.length };
 }
 
-export async function listUpcomingBusyBlocks(limit = 40) {
+export type BusyBlockRecord = {
+  _id?: unknown;
+  startAt: Date;
+  endAt: Date;
+  summary?: string;
+  description?: string;
+  allDay?: boolean;
+};
+
+export async function listUpcomingBusyBlocks(
+  limit = 40,
+  timeoutMs = LEAD_READ_BUDGET_MS,
+): Promise<BusyBlockRecord[]> {
   await connectToDatabase();
   const now = new Date();
   const end = new Date(now.getTime() + WINDOW_DAYS * 86400000);
-  return BusyBlock.find({
-    source: 'personal_ics',
-    endAt: { $gte: now },
-    startAt: { $lte: end },
-  })
-    .sort({ startAt: 1 })
-    .limit(limit)
-    .lean();
+  const budget = Math.max(1, timeoutMs);
+  const notes = await withMongoAbort(budget, (signal) =>
+    mongoose.connection
+      .collection(BusyBlock.collection.name)
+      .find(
+        {
+          source: 'personal_ics',
+          endAt: { $gte: now },
+          startAt: { $lte: end },
+        },
+        { signal, maxTimeMS: budget },
+      )
+      .sort({ startAt: 1 })
+      .limit(limit)
+      .toArray(),
+  );
+  return notes as BusyBlockRecord[];
 }
 
 /** Convert busy blocks to occupied slots for free-window / overlap helpers. */

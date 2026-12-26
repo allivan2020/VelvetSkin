@@ -1,5 +1,11 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
+import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import { serializeClientForAdmin } from '@/lib/crm-serialize';
+import {
+  isMongoUnavailableError,
+  MONGO_UNAVAILABLE_MESSAGE,
+} from '@/lib/mongo-unavailable';
 import Client from '@/models/Client';
 import { errorResponse } from '@/lib/api-helpers';
 import {
@@ -14,9 +20,20 @@ import { withPhoneLock } from '@/lib/phone-lock';
 export async function GET() {
   try {
     await connectToDatabase();
-    const clients = await Client.find({}).sort({ updatedAt: -1 });
-    return NextResponse.json(clients);
+    const clients = await findCollectionWithAbort(
+      Client.collection.name,
+      {},
+      { sort: { updatedAt: -1 } },
+    );
+    return NextResponse.json(
+      clients.map((client) =>
+        serializeClientForAdmin(client as Record<string, unknown>),
+      ),
+    );
   } catch (e) {
+    if (isMongoUnavailableError(e)) {
+      return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
+    }
     return errorResponse('Помилка завантаження бази клієнтів', 500, e);
   }
 }
