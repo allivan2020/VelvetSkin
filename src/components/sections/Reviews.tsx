@@ -1,13 +1,22 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
 import Link from 'next/link';
 import { useTranslations } from 'next-intl';
 import {
   formatReviewDateUTC,
   type ApprovedReview,
 } from '@/lib/review-date';
+import {
+  createReviewIdempotencyKey,
+  fingerprintReviewPayload,
+  readReviewSuccess,
+} from '@/lib/review-submit-key';
+
+const TURNSTILE_SITE_KEY =
+  process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '0x4AAAAAACppbzwvZa1GFBX5';
 
 interface ReviewType {
   _id: string;
@@ -37,6 +46,12 @@ const Reviews = ({
   const [isSending, setIsSending] = useState(false);
   const [formData, setFormData] = useState({ name: '', text: '' });
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileInstance>(null);
+  const submittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(createReviewIdempotencyKey());
+  const payloadFingerprintRef = useRef('');
 
   const loadReviews = async () => {
     setLoadState('loading');
@@ -84,29 +99,103 @@ const Reviews = ({
       setActiveIndex((prev) => (prev - 1 + reviews.length) % reviews.length);
   };
 
+  const resetCaptcha = () => {
+    setCaptchaToken(null);
+    turnstileRef.current?.reset();
+  };
+
+  const messageForStatus = (
+    status: number,
+    code?: string,
+  ): string => {
+    if (status === 400) return t('modal.errors.invalid');
+    if (status === 403) return t('modal.errors.captcha');
+    if (status === 409 && code === 'REVIEW_IN_PROGRESS') {
+      return t('modal.errors.inProgress');
+    }
+    if (status === 409) return t('modal.errors.conflict');
+    if (status === 429) return t('modal.errors.rateLimit');
+    if (status === 503) return t('modal.errors.unavailable');
+    return t('modal.errors.server');
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSending) return;
+    if (submittingRef.current || isSending) return;
 
+    const name = formData.name.trim();
+    const text = formData.text.trim();
+    if (!name || name.length > 100) {
+      setSubmitError(t('modal.errors.name'));
+      return;
+    }
+    if (text.length < 3 || text.length > 2000) {
+      setSubmitError(t('modal.errors.text'));
+      return;
+    }
+    if (!captchaToken) {
+      setSubmitError(t('modal.errors.captcha'));
+      return;
+    }
+
+    const fingerprint = fingerprintReviewPayload({ name, text });
+    if (
+      payloadFingerprintRef.current &&
+      payloadFingerprintRef.current !== fingerprint
+    ) {
+      idempotencyKeyRef.current = createReviewIdempotencyKey();
+    }
+    payloadFingerprintRef.current = fingerprint;
+
+    submittingRef.current = true;
     setIsSending(true);
+    setSubmitError(null);
     try {
       const response = await fetch('/api/reviews', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({
+          name,
+          text,
+          captcha: captchaToken,
+          idempotencyKey: idempotencyKeyRef.current,
+        }),
       });
 
-      if (response.ok) {
-        setIsSubmitted(true);
-        setTimeout(() => {
-          setIsModalOpen(false);
-          setIsSubmitted(false);
-          setFormData({ name: '', text: '' });
-        }, 3000);
+      let data: unknown = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
       }
+
+      const reviewId = readReviewSuccess(data);
+      if (!response.ok || !reviewId) {
+        const code =
+          data && typeof data === 'object' && 'code' in data
+            ? String((data as { code?: unknown }).code || '')
+            : '';
+        setSubmitError(messageForStatus(response.status, code));
+        resetCaptcha();
+        return;
+      }
+
+      idempotencyKeyRef.current = createReviewIdempotencyKey();
+      payloadFingerprintRef.current = '';
+      setIsSubmitted(true);
+      setTimeout(() => {
+        setIsModalOpen(false);
+        setIsSubmitted(false);
+        setFormData({ name: '', text: '' });
+        setSubmitError(null);
+        resetCaptcha();
+      }, 3000);
     } catch (error) {
       console.error('Submit error', error);
+      setSubmitError(t('modal.errors.network'));
+      resetCaptcha();
     } finally {
+      submittingRef.current = false;
       setIsSending(false);
     }
   };
@@ -293,7 +382,9 @@ const Reviews = ({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setIsModalOpen(false)}
+              onClick={() => {
+                if (!submittingRef.current) setIsModalOpen(false);
+              }}
               className="absolute inset-0 bg-brand-ink/50 backdrop-blur-md"
             />
             <motion.div
@@ -304,7 +395,9 @@ const Reviews = ({
             >
               <button
                 type="button"
-                onClick={() => setIsModalOpen(false)}
+                onClick={() => {
+                  if (!submittingRef.current) setIsModalOpen(false);
+                }}
                 aria-label={t('closeAria')}
                 className="absolute top-6 right-6 text-brand-ink/40 hover:text-brand-ink p-2"
               >
@@ -361,9 +454,37 @@ const Reviews = ({
                         className="w-full px-5 py-4 rounded-2xl bg-white/70 border border-brand-line focus:border-brand-bronze outline-none text-[13px] resize-none"
                       />
                     </div>
+                    <div className="flex justify-center min-h-[65px]">
+                      <Turnstile
+                        ref={turnstileRef}
+                        siteKey={TURNSTILE_SITE_KEY}
+                        onSuccess={(token) => {
+                          setCaptchaToken(token);
+                          setSubmitError(null);
+                        }}
+                        onError={() => {
+                          setCaptchaToken(null);
+                          setSubmitError(t('modal.errors.captcha'));
+                        }}
+                        onExpire={() => setCaptchaToken(null)}
+                        options={{
+                          theme: 'light',
+                          retry: 'auto',
+                          refreshExpired: 'auto',
+                        }}
+                      />
+                    </div>
+                    {submitError && (
+                      <p
+                        role="alert"
+                        className="text-center text-sm text-red-600 bg-red-50/80 rounded-xl px-3 py-2"
+                      >
+                        {submitError}
+                      </p>
+                    )}
                     <button
                       type="submit"
-                      disabled={isSending}
+                      disabled={isSending || !captchaToken}
                       className="btn-primary mt-2 w-full disabled:opacity-50"
                     >
                       {isSending ? t('modal.sending') : t('modal.send')}
