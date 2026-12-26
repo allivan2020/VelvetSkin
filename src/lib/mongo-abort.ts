@@ -47,7 +47,7 @@ export async function mongoIsReachable(timeoutMs = 2_000): Promise<boolean> {
     const db = mongoose.connection.db;
     if (!db) return false;
     await withMongoAbort(timeoutMs, (signal) =>
-      db.admin().command({ ping: 1 }, abortOptions({}, signal)),
+      db.command({ ping: 1 }, { signal }),
     );
     return true;
   } catch {

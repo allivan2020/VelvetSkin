@@ -181,10 +181,11 @@ async function main() {
   const { GET: reviewsGET } = await import('../src/app/api/admin/reviews/route');
   const { healthTestHooks } = await import('../src/lib/monitor');
   const { createLeadTestHooks } = await import('../src/lib/create-lead');
-  const { HEALTH_BUDGET_MS, LEAD_READ_BUDGET_MS } = await import(
-    '../src/lib/mongo-abort'
-  );
+  const { HEALTH_BUDGET_MS, LEAD_READ_BUDGET_MS, mongoIsReachable } =
+    await import('../src/lib/mongo-abort');
+  const { STALE_PENDING_MS } = await import('../src/lib/lead-idempotency');
   const Lead = (await import('../src/models/Lead')).default;
+  const LeadIdempotency = (await import('../src/models/LeadIdempotency')).default;
   const Client = (await import('../src/models/Client')).default;
   const Review = (await import('../src/models/Review')).default;
 
@@ -371,9 +372,37 @@ async function main() {
     );
   });
 
+  await run('available ping returns true and delayed ping aborts near 2s', async () => {
+    const warmStarted = Date.now();
+    const warmReachable = await mongoIsReachable(2000);
+    const warmMs = Date.now() - warmStarted;
+    assert(warmReachable === true, 'available ping was false');
+    assert(warmMs < 1500, `available ping slow ${warmMs}ms`);
+
+    proxy.delayMs = 6000;
+    proxy.delayNeedles = ['ping'];
+    const started = Date.now();
+    const reachable = await mongoIsReachable(2000);
+    const elapsed = Date.now() - started;
+    proxy.delayMs = 0;
+    proxy.delayNeedles = [];
+    await restoreProxy();
+    assert(reachable === false, `delayed ping returned ${reachable}`);
+    assert(elapsed >= 1500, `delayed ping returned too quickly ${elapsed}ms`);
+    assert(elapsed < 3500, `delayed ping abort slow ${elapsed}ms`);
+    console.log(
+      `METRIC delayed ping ${elapsed}ms reachable=${reachable} warm=${warmMs}ms`,
+    );
+  });
+
   await run('full database hang during calendar returns 503 without a lead', async () => {
     const before = await Lead.countDocuments();
     const notices = telegram.count;
+    const key = randomUUID();
+    assert(
+      mongoose.connection.readyState === 1,
+      `connection not open before hang ${mongoose.connection.readyState}`,
+    );
     createLeadTestHooks.beforeCalendar = async () => {
       proxy.pauseResponses = true;
     };
@@ -381,22 +410,47 @@ async function main() {
     let response: Response | undefined;
     let elapsed = 0;
     try {
-      response = await leadsPOST(leadRequest('10.5.1.2', randomUUID()));
+      response = await leadsPOST(leadRequest('10.5.1.2', key));
       elapsed = Date.now() - started;
     } finally {
       createLeadTestHooks.beforeCalendar = undefined;
       await restoreProxy();
     }
     assert(response && response.status === 503, `calendar status ${response?.status}`);
-    assert(
-      elapsed < LEAD_READ_BUDGET_MS * 3 + 8000,
-      `calendar hang slow ${elapsed}ms`,
-    );
+    assert(elapsed < 12_000, `calendar hang slow ${elapsed}ms`);
     console.log(
       `METRIC full DB hang during calendar ${elapsed}ms status=${response.status} readyState=${mongoose.connection.readyState}`,
     );
     assert((await Lead.countDocuments()) === before, 'calendar hang created a lead');
     assert(telegram.count === notices, 'calendar hang sent a notification');
+
+    const claim = await LeadIdempotency.findById(key).lean();
+    if (claim?.status === 'pending' && !claim.leadId) {
+      const blocked = await leadsPOST(leadRequest('10.5.1.25', key));
+      assert(blocked.status === 409, `pending claim retry ${blocked.status}`);
+      assert((await Lead.countDocuments({ idempotencyKey: key })) === 0, 'pending retry created a lead');
+      const age = Date.now() - new Date(claim.updatedAt || 0).getTime();
+      await sleep(Math.max(0, STALE_PENDING_MS - age + 50));
+      const takeover = await leadsPOST(leadRequest('10.5.1.26', key));
+      const takeoverBody = (await takeover.json()) as { id?: string };
+      assert(takeover.status === 200 && takeoverBody.id, `takeover status ${takeover.status}`);
+      assert((await Lead.countDocuments({ idempotencyKey: key })) === 1, 'takeover duplicate');
+      const replay = await leadsPOST(leadRequest('10.5.1.27', key));
+      const replayBody = (await replay.json()) as { id?: string };
+      assert(replay.status === 200 && replayBody.id === takeoverBody.id, 'takeover replay');
+      console.log(
+        `METRIC hang retry pending=409 takeover=${takeover.status} leads=1`,
+      );
+    } else {
+      const retry = await leadsPOST(leadRequest('10.5.1.25', key));
+      const retryBody = (await retry.json()) as { id?: string };
+      assert(retry.status === 200 && retryBody.id, `hang retry status ${retry.status}`);
+      assert((await Lead.countDocuments({ idempotencyKey: key })) === 1, 'hang retry duplicate');
+      const replay = await leadsPOST(leadRequest('10.5.1.26', key));
+      const replayBody = (await replay.json()) as { id?: string };
+      assert(replay.status === 200 && replayBody.id === retryBody.id, 'hang retry replay');
+      console.log(`METRIC hang retry status=${retry.status} leads=1`);
+    }
   });
 
   await run('health and leads recover after connections resume', async () => {
