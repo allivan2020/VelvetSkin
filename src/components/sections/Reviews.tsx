@@ -10,6 +10,11 @@ import {
   type ApprovedReview,
 } from '@/lib/review-date';
 import {
+  carouselCardMotion,
+  isTextOverflowing,
+  shouldShowCarouselNav,
+} from '@/lib/reviews-carousel';
+import {
   canSubmitReview,
   captchalessRetryAllowed,
   createReviewIdempotencyKey,
@@ -22,6 +27,51 @@ import {
 
 const TURNSTILE_SITE_KEY =
   process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '0x4AAAAAACppbzwvZa1GFBX5';
+
+function ReviewQuote({
+  id,
+  text,
+  onOverflowChange,
+}: {
+  id: string;
+  text: string;
+  onOverflowChange: (id: string, overflowing: boolean) => void;
+}) {
+  const ref = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+
+    const measure = () => {
+      onOverflowChange(id, isTextOverflowing(el.scrollHeight, el.clientHeight));
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    window.addEventListener('resize', measure);
+    let cancelled = false;
+    void document.fonts?.ready.then(() => {
+      if (!cancelled) measure();
+    });
+
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [id, text, onOverflowChange]);
+
+  return (
+    <p
+      ref={ref}
+      className="font-cormorant italic text-[19px] md:text-[21px] leading-[1.55] text-brand-ink/80 mb-4 relative z-10 line-clamp-6 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+    >
+      “{text}”
+    </p>
+  );
+}
 
 interface ReviewType {
   _id: string;
@@ -48,6 +98,12 @@ const Reviews = ({
   >(initialStatus === 'error' ? 'error' : 'ready');
   const [activeIndex, setActiveIndex] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [fullReview, setFullReview] = useState<ReviewType | null>(null);
+  const [overflowById, setOverflowById] = useState<Record<string, boolean>>({});
+  const dragMovedRef = useRef(false);
+  const prevOffsetRef = useRef<Record<string, number>>({});
+  const fullReviewTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const fullReviewCloseRef = useRef<HTMLButtonElement | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [formData, setFormData] = useState({ name: '', text: '' });
   const [isSubmitted, setIsSubmitted] = useState(false);
@@ -167,7 +223,54 @@ const Reviews = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isModalOpen, closeModal]);
 
+  const markOverflow = useCallback((id: string, overflowing: boolean) => {
+    setOverflowById((prev) =>
+      prev[id] === overflowing ? prev : { ...prev, [id]: overflowing },
+    );
+  }, []);
+
+  const closeFullReview = useCallback(() => {
+    setFullReview(null);
+    queueMicrotask(() => fullReviewTriggerRef.current?.focus());
+  }, []);
+
+  const openFullReview = (
+    review: ReviewType,
+    trigger: HTMLButtonElement,
+  ) => {
+    if (dragMovedRef.current) return;
+    fullReviewTriggerRef.current = trigger;
+    setFullReview(review);
+  };
+
+  useEffect(() => {
+    if (!fullReview) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    fullReviewCloseRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeFullReview();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [fullReview, closeFullReview]);
+
   useEffect(() => () => clearCloseTimer(), []);
+
+  useEffect(() => {
+    const nextOffsets: Record<string, number> = {};
+    reviews.forEach((review, index) => {
+      nextOffsets[review._id] = carouselCardMotion(
+        index,
+        activeIndex,
+        reviews.length,
+      ).offset;
+    });
+    prevOffsetRef.current = nextOffsets;
+  }, [activeIndex, reviews]);
 
   const nextReview = () => {
     if (reviews.length > 0)
@@ -332,7 +435,7 @@ const Reviews = ({
           </h2>
         </header>
 
-        <div className="relative h-[400px] w-full max-w-5xl mx-auto flex justify-center items-center touch-pan-y mb-10">
+        <div className="relative h-[460px] w-full max-w-5xl mx-auto flex justify-center items-center touch-pan-y mb-10">
           {loadState === 'loading' ? (
             <div className="flex items-center justify-center w-full h-full">
               <p className="font-poppins text-brand-bronze animate-pulse uppercase tracking-[0.25em] text-[10px] font-medium">
@@ -366,46 +469,93 @@ const Reviews = ({
           ) : (
             <AnimatePresence initial={false}>
               {reviews.map((review, index) => {
-                let offset = index - activeIndex;
-                const total = reviews.length;
-                if (offset > Math.floor(total / 2)) offset -= total;
-                if (offset < -Math.floor(total / 2)) offset += total;
-
-                const isActive = offset === 0;
+                const card = carouselCardMotion(
+                  index,
+                  activeIndex,
+                  reviews.length,
+                );
+                const previousOffset = prevOffsetRef.current[review._id];
+                const wrapped =
+                  previousOffset !== undefined &&
+                  Math.abs(card.offset - previousOffset) > 1;
                 const formattedDate =
                   review.formattedDate ||
                   formatReviewDateUTC(review.createdAt);
+                const showReadFull =
+                  card.isActive && Boolean(overflowById[review._id]);
 
                 return (
-                  <motion.div
+                  <div
                     key={review._id}
+                    className="absolute inset-0 flex items-center justify-center"
+                    style={{
+                      zIndex: card.zIndex,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                  <motion.div
                     initial={false}
                     animate={{
-                      x: offset === 0 ? '0%' : offset > 0 ? '105%' : '-105%',
-                      scale: isActive ? 1 : 0.92,
-                      opacity: isActive ? 1 : 0.35,
-                      zIndex: isActive ? 10 : 5,
+                      x: card.x,
+                      scale: card.scale,
+                      opacity: card.opacity,
                     }}
-                    transition={{ duration: 0.55, ease: [0.32, 0.72, 0, 1] }}
-                    drag="x"
+                    transition={{
+                      duration: wrapped ? 0 : 0.55,
+                      ease: [0.32, 0.72, 0, 1],
+                    }}
+                    drag={card.visible ? 'x' : false}
                     dragConstraints={{ left: 0, right: 0 }}
+                    onDragStart={() => {
+                      dragMovedRef.current = false;
+                    }}
+                    onDrag={(_, info) => {
+                      if (Math.abs(info.offset.x) > 8) {
+                        dragMovedRef.current = true;
+                      }
+                    }}
                     onDragEnd={(_, { offset: dragOffset }) => {
                       if (dragOffset.x < -50) nextReview();
                       else if (dragOffset.x > 50) prevReview();
                     }}
-                    className={`absolute w-full max-w-[340px] md:max-w-[400px] p-8 md:p-10 rounded-[28px] glass ${
-                      isActive
+                    aria-hidden={!card.visible}
+                    style={{ pointerEvents: card.visible ? 'auto' : 'none' }}
+                    className={`relative w-full max-w-[340px] md:max-w-[400px] p-8 md:p-10 rounded-[28px] glass ${
+                      card.isActive
                         ? 'cursor-grab active:cursor-grabbing'
-                        : 'cursor-pointer'
+                        : card.isNeighbor
+                          ? 'cursor-pointer'
+                          : 'pointer-events-none'
                     }`}
                     onClick={() => {
-                      if (offset === 1) nextReview();
-                      if (offset === -1) prevReview();
+                      if (dragMovedRef.current) {
+                        dragMovedRef.current = false;
+                        return;
+                      }
+                      if (card.offset === 1) nextReview();
+                      if (card.offset === -1) prevReview();
                     }}
                   >
-                    <p className="font-cormorant italic text-[19px] md:text-[21px] leading-[1.55] text-brand-ink/80 mb-8 relative z-10 line-clamp-6">
-                      “{review.text}”
-                    </p>
+                    <ReviewQuote
+                      id={review._id}
+                      text={review.text}
+                      onOverflowChange={markOverflow}
+                    />
+
+                    {showReadFull ? (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openFullReview(review, event.currentTarget);
+                        }}
+                        className="mb-5 font-poppins text-[11px] tracking-[0.08em] text-brand-bronze hover:text-brand-ink transition-colors"
+                      >
+                        {t('readFull')}
+                      </button>
+                    ) : (
+                      <div className="mb-5 h-[18px]" aria-hidden="true" />
+                    )}
 
                     <div className="flex items-end justify-between border-t border-brand-line pt-5">
                       <div>
@@ -433,13 +583,14 @@ const Reviews = ({
                       </div>
                     </div>
                   </motion.div>
+                  </div>
                 );
               })}
             </AnimatePresence>
           )}
         </div>
 
-        {reviews.length > 1 && (
+        {shouldShowCarouselNav(reviews.length) && (
           <div className="flex justify-center items-center gap-10 md:gap-14 mb-14 relative z-20">
             <button
               type="button"
@@ -484,6 +635,76 @@ const Reviews = ({
           </button>
         </div>
       </div>
+
+      <AnimatePresence>
+        {fullReview && (
+          <div
+            className="fixed inset-0 z-[110] flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="full-review-title"
+            aria-label={t('fullReviewAria')}
+          >
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={closeFullReview}
+              className="absolute inset-0 bg-brand-ink/50 backdrop-blur-md"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.97 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.97 }}
+              className="relative w-full max-w-lg max-h-[min(90vh,720px)] overflow-y-auto overflow-x-hidden p-8 md:p-10 rounded-[28px] glass shadow-2xl"
+            >
+              <button
+                ref={fullReviewCloseRef}
+                type="button"
+                onClick={closeFullReview}
+                aria-label={t('closeAria')}
+                className="absolute top-4 right-4 min-h-11 min-w-11 text-brand-ink/40 hover:text-brand-ink p-2"
+              >
+                ✕
+              </button>
+
+              <p
+                id="full-review-title"
+                className="font-cormorant italic text-[21px] md:text-[24px] leading-[1.6] text-brand-ink/85 mb-8 pr-8 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+              >
+                “{fullReview.text}”
+              </p>
+
+              <div className="flex items-end justify-between border-t border-brand-line pt-5 gap-4">
+                <div className="min-w-0">
+                  <h3 className="font-poppins text-[11px] uppercase tracking-[0.18em] text-brand-ink font-medium break-words">
+                    {fullReview.name}
+                  </h3>
+                  <span className="text-brand-bronze text-[10px] font-medium block mt-1.5">
+                    {fullReview.formattedDate ||
+                      formatReviewDateUTC(fullReview.createdAt)}
+                  </span>
+                </div>
+                <div className="text-[10px] uppercase tracking-[0.12em] font-medium text-right shrink-0">
+                  {fullReview.link && fullReview.link !== '#' ? (
+                    <Link
+                      href={fullReview.link}
+                      target="_blank"
+                      className="inline-flex items-center min-h-11 text-brand-bronze hover:text-brand-ink transition-colors"
+                    >
+                      {fullReview.source || t('sourceDefault')} ↗
+                    </Link>
+                  ) : (
+                    <span className="inline-flex items-center min-h-11 text-brand-muted">
+                      {fullReview.source || t('sourceDefault')}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {isModalOpen && (

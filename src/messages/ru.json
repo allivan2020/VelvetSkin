@@ -111,6 +111,8 @@
     "prevAria": "Предыдущий отзыв",
     "nextAria": "Следующий отзыв",
     "ctaButton": "Оставить отзыв",
+    "readFull": "Читать полностью",
+    "fullReviewAria": "Полный отзыв",
     "closeAria": "Закрыть",
     "modal": {
       "title": "Ваш отзыв",
