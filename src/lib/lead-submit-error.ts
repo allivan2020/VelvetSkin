@@ -82,8 +82,19 @@ export function leadSubmitErrorMessageKey(
   }
 }
 
-export function keepLeadSubmitErrorAfterCaptchaRefresh(
-  submitError: string | null,
+export function shouldApplyBookingSessionTimer(
+  scheduledSession: number,
+  currentSession: number,
+): boolean {
+  return scheduledSession === currentSession;
+}
+
+export function nextBookingCaptchaErrorAfterTurnstileEvent(
+  event: 'success' | 'error' | 'expire',
+  captchaErrorMessage: string,
+  currentCaptchaError: string | null,
 ): string | null {
-  return submitError;
+  if (event === 'error') return captchaErrorMessage;
+  if (event === 'success') return null;
+  return currentCaptchaError;
 }

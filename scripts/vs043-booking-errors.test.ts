@@ -128,8 +128,9 @@ async function main() {
   const { POST: publicPOST } = await import('../src/app/api/leads/route');
   const {
     classifyLeadSubmitFailure,
-    keepLeadSubmitErrorAfterCaptchaRefresh,
     leadSubmitErrorMessageKey,
+    nextBookingCaptchaErrorAfterTurnstileEvent,
+    shouldApplyBookingSessionTimer,
     LEAD_CONFLICT_CODE,
     LEAD_IN_PROGRESS_CODE,
   } = await import('../src/lib/lead-submit-error');
@@ -291,13 +292,157 @@ async function main() {
     );
   });
 
-  await run('Turnstile refresh keeps the current submit error', async () => {
-    const submitError = 'Забагато спроб. Зачекайте хвилину і спробуйте знову.';
-    let stored = submitError;
-    stored = keepLeadSubmitErrorAfterCaptchaRefresh(stored) || '';
-    assert(stored === submitError, 'captcha refresh cleared submit error');
-    stored = keepLeadSubmitErrorAfterCaptchaRefresh(submitError) || '';
-    assert(stored === submitError, 'captcha success cleared submit error');
+  await run('Turnstile onError then onSuccess keeps 429 and 503 submit errors', async () => {
+    const booking = readFileSync('src/components/ui/BookingModal.tsx', 'utf8');
+    const captchaMessage = 'Підтвердіть, що ви не робот.';
+    const rateLimitError =
+      'Забагато спроб. Зачекайте хвилину і спробуйте знову.';
+    const unavailableError = 'Сервіс тимчасово недоступний. Спробуйте пізніше.';
+
+    const applyTurnstile = (
+      submitError: string,
+      event: 'error' | 'success',
+      captchaError: string | null,
+    ) => ({
+      submitError,
+      captchaError: nextBookingCaptchaErrorAfterTurnstileEvent(
+        event,
+        captchaMessage,
+        captchaError,
+      ),
+    });
+
+    let rateState = { submitError: rateLimitError, captchaError: null as string | null };
+    rateState = applyTurnstile(rateState.submitError, 'error', rateState.captchaError);
+    assert(
+      rateState.submitError === rateLimitError,
+      'Turnstile onError cleared the 429 submit error',
+    );
+    assert(
+      rateState.captchaError === captchaMessage,
+      'Turnstile onError did not set captcha error',
+    );
+    rateState = applyTurnstile(
+      rateState.submitError,
+      'success',
+      rateState.captchaError,
+    );
+    assert(
+      rateState.submitError === rateLimitError,
+      'Turnstile onSuccess cleared the 429 submit error',
+    );
+    assert(rateState.captchaError === null, 'Turnstile onSuccess kept captcha error');
+
+    let unavailableState = {
+      submitError: unavailableError,
+      captchaError: null as string | null,
+    };
+    unavailableState = applyTurnstile(
+      unavailableState.submitError,
+      'error',
+      unavailableState.captchaError,
+    );
+    unavailableState = applyTurnstile(
+      unavailableState.submitError,
+      'success',
+      unavailableState.captchaError,
+    );
+    assert(
+      unavailableState.submitError === unavailableError,
+      'Turnstile refresh cleared the 503 submit error',
+    );
+    assert(
+      unavailableState.captchaError === null,
+      'Turnstile refresh kept captcha error after 503',
+    );
+
+    const turnstileStart = booking.indexOf('<Turnstile\n');
+    const turnstileBlock = booking.slice(
+      turnstileStart,
+      booking.indexOf('options={{', turnstileStart),
+    );
+    assert(
+      turnstileBlock.includes('nextBookingCaptchaErrorAfterTurnstileEvent'),
+      'booking Turnstile handlers are not wired to captcha state',
+    );
+    assert(
+      !turnstileBlock.includes('setSubmitError'),
+      'booking Turnstile handlers still change submit error',
+    );
+    assert(
+      !booking.includes('keepLeadSubmitErrorAfterCaptchaRefresh'),
+      'booking still uses the unused captcha helper',
+    );
+  });
+
+  await run('stale booking close timers cannot reset a new form session', async () => {
+    const booking = readFileSync('src/components/ui/BookingModal.tsx', 'utf8');
+    assert(
+      booking.includes('shouldApplyBookingSessionTimer'),
+      'booking timers are not session-guarded',
+    );
+    assert(
+      booking.includes('successCloseTimerRef') &&
+        booking.includes('resetTimerRef') &&
+        booking.includes('clearBookingTimers'),
+      'booking does not track and clear both close timers',
+    );
+    assert(
+      !booking.includes('setTimeout(closeModal, 8000)'),
+      'booking still schedules an unbound success close timer',
+    );
+
+    let currentSession = 1;
+    let modalOpen = true;
+    let formName = 'Сесія A';
+    let idempotencyKey = 'key-a';
+    let status: 'success' | 'idle' | 'error' = 'success';
+
+    const applySuccessClose = (scheduledSession: number) => {
+      if (!shouldApplyBookingSessionTimer(scheduledSession, currentSession)) {
+        return;
+      }
+      modalOpen = false;
+    };
+    const applyReset = (scheduledSession: number) => {
+      if (!shouldApplyBookingSessionTimer(scheduledSession, currentSession)) {
+        return;
+      }
+      formName = '';
+      idempotencyKey = 'key-reset';
+      status = 'idle';
+    };
+
+    const successSession = currentSession;
+    modalOpen = false;
+    const resetSession = currentSession;
+    currentSession += 1;
+    modalOpen = true;
+    formName = 'Сесія B';
+    idempotencyKey = 'key-b';
+    status = 'idle';
+
+    applySuccessClose(successSession);
+    applyReset(resetSession);
+    assert(modalOpen, 'stale success timer closed the new booking session');
+    assert(formName === 'Сесія B', 'stale reset timer cleared the new form');
+    assert(
+      idempotencyKey === 'key-b',
+      'stale reset timer replaced the new idempotency key',
+    );
+
+    status = 'error';
+    applySuccessClose(successSession);
+    applyReset(resetSession);
+    assert(modalOpen, 'stale timer closed the booking form after 429');
+    assert(formName === 'Сесія B', 'stale timer cleared form data after 429');
+    assert(status === 'error', 'stale timer changed the new submit error state');
+
+    const autoSession = currentSession;
+    applySuccessClose(autoSession);
+    assert(!modalOpen, 'current success timer did not close the booking modal');
+    applyReset(autoSession);
+    assert(formName === '', 'current reset timer did not clear the closed form');
   });
 
   await run('API returns stable codes for both 409 booking conflicts', async () => {
