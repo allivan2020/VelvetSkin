@@ -73,7 +73,7 @@ export const resendLeadNotifySchema = z.object({
 export const createReviewSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   text: z.string().trim().min(3).max(2000),
-  captcha: z.string().min(1, 'Капча обовʼязкова'),
+  captcha: z.string().min(1, 'Капча обовʼязкова').optional(),
   idempotencyKey: z
     .string()
     .regex(

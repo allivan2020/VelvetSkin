@@ -35,3 +35,38 @@ export function readReviewSuccess(body: unknown): string | null {
   if (data.success !== true) return null;
   return readMongoObjectId(data.id);
 }
+
+export function keepSubmitErrorAfterCaptchaRefresh(
+  currentError: string | null,
+  captchaError: string,
+): string | null {
+  if (!currentError || currentError === captchaError) return null;
+  return currentError;
+}
+
+export function canCloseReviewModal(isSending: boolean): boolean {
+  return !isSending;
+}
+
+export function shouldApplyReviewCloseTimer(
+  scheduledSession: number,
+  currentSession: number,
+): boolean {
+  return scheduledSession === currentSession;
+}
+
+export function canSubmitReview(input: {
+  captchaToken: string | null;
+  allowCaptchalessRetry: boolean;
+}): boolean {
+  return Boolean(input.captchaToken) || input.allowCaptchalessRetry;
+}
+
+export function shouldAllowCaptchalessRetry(input: {
+  status: number | null;
+  code?: string;
+}): boolean {
+  if (input.status === null) return true;
+  if (input.status === 500 || input.status === 503) return true;
+  return input.status === 409 && input.code === 'REVIEW_IN_PROGRESS';
+}

@@ -256,6 +256,13 @@ async function main() {
     await import('../src/app/api/admin/reviews/route');
   const { GET: healthGET } = await import('../src/app/api/health/route');
   const { createReviewTestHooks } = await import('../src/lib/create-review');
+  const {
+    canCloseReviewModal,
+    canSubmitReview,
+    keepSubmitErrorAfterCaptchaRefresh,
+    shouldAllowCaptchalessRetry,
+    shouldApplyReviewCloseTimer,
+  } = await import('../src/lib/review-submit-key');
   const { STALE_PENDING_MS } = await import('../src/lib/review-idempotency');
   const { LEAD_READ_BUDGET_MS } = await import('../src/lib/mongo-abort');
   const Review = (await import('../src/models/Review')).default;
@@ -608,6 +615,135 @@ async function main() {
     assert(firstBody.id || replay.id, 'uncertain commit lost the review');
     assert(replay.id === (firstBody.id || replay.id), 'uncertain commit replay id');
     assert((await Review.countDocuments({ idempotencyKey: body.idempotencyKey })) === 1, 'uncertain commit duplicate');
+  });
+
+  await run('F1 captcha refresh keeps non-captcha submit errors', async () => {
+    const captchaError = 'Підтвердіть, що ви не робот, і спробуйте ще раз.';
+    assert(
+      keepSubmitErrorAfterCaptchaRefresh('Забагато спроб.', captchaError) ===
+        'Забагато спроб.',
+      '429 error cleared by captcha refresh',
+    );
+    assert(
+      keepSubmitErrorAfterCaptchaRefresh(
+        'Сервіс тимчасово недоступний.',
+        captchaError,
+      ) === 'Сервіс тимчасово недоступний.',
+      '503 error cleared by captcha refresh',
+    );
+    assert(
+      keepSubmitErrorAfterCaptchaRefresh('Немає зʼєднання.', captchaError) ===
+        'Немає зʼєднання.',
+      'network error cleared by captcha refresh',
+    );
+    assert(
+      keepSubmitErrorAfterCaptchaRefresh(captchaError, captchaError) === null,
+      'captcha error not cleared after refresh',
+    );
+  });
+
+  await run('F2 sending locks close actions and stale close timer', async () => {
+    assert(canCloseReviewModal(true) === false, 'close allowed while sending');
+    assert(canCloseReviewModal(false) === true, 'close blocked while idle');
+    assert(
+      shouldApplyReviewCloseTimer(1, 2) === false,
+      'stale close timer applied to a new modal session',
+    );
+    assert(
+      shouldApplyReviewCloseTimer(3, 3) === true,
+      'current close timer skipped',
+    );
+  });
+
+  await run('F3 completed replay works without captcha', async () => {
+    const body = reviewBody({ text: 'Відгук для повтору без капчі' });
+    const first = await readJson(await reviewsPOST(reviewRequest('10.6.2.47', body)));
+    assert(first.id, 'replay precondition');
+    const replay = await reviewsPOST(
+      reviewRequest('10.6.2.48', {
+        name: body.name,
+        text: body.text,
+        idempotencyKey: body.idempotencyKey,
+      }),
+    );
+    const replayBody = await readJson(replay);
+    assert(replay.status === 200 && replayBody.id === first.id, 'captchaless replay');
+    assert(replayBody.replayed === true, 'captchaless replay flag');
+    assert(
+      (await Review.countDocuments({ idempotencyKey: body.idempotencyKey })) === 1,
+      'captchaless replay duplicate',
+    );
+  });
+
+  await run('F3 new review and takeover still require captcha', async () => {
+    const fresh = await reviewsPOST(
+      reviewRequest('10.6.2.49', {
+        name: 'Olena Review',
+        text: 'Новий відгук без капчі',
+        idempotencyKey: randomUUID(),
+      }),
+    );
+    assert(fresh.status === 403, `new review without captcha ${fresh.status}`);
+
+    const body = reviewBody({ text: 'Takeover без капчі' });
+    const staleKey = body.idempotencyKey;
+    if (!staleKey) throw new Error('takeover captcha key');
+    await mongoose.connection.collection(ReviewIdempotency.collection.name).insertOne({
+      _id: staleKey,
+      payloadHash: (await import('../src/lib/review-idempotency')).hashReviewPayload({
+        name: body.name || '',
+        text: body.text || '',
+      }),
+      claimId: randomUUID(),
+      status: 'pending',
+      reviewId: null,
+      createdAt: new Date(Date.now() - STALE_PENDING_MS - 50),
+      updatedAt: new Date(Date.now() - STALE_PENDING_MS - 50),
+    } as never);
+    const takeover = await reviewsPOST(
+      reviewRequest('10.6.2.50', {
+        name: body.name,
+        text: body.text,
+        idempotencyKey: staleKey,
+      }),
+    );
+    assert(takeover.status === 403, `takeover without captcha ${takeover.status}`);
+    assert(
+      (await Review.countDocuments({ idempotencyKey: staleKey })) === 0,
+      'takeover without captcha created a review',
+    );
+  });
+
+  await run('F3 client retries uncertain result without a new captcha', async () => {
+    assert(
+      shouldAllowCaptchalessRetry({ status: null }) === true,
+      'network retry blocked',
+    );
+    assert(
+      shouldAllowCaptchalessRetry({ status: 503 }) === true,
+      '503 retry blocked',
+    );
+    assert(
+      shouldAllowCaptchalessRetry({
+        status: 409,
+        code: 'REVIEW_IN_PROGRESS',
+      }) === true,
+      'in-progress retry blocked',
+    );
+    assert(
+      shouldAllowCaptchalessRetry({ status: 403 }) === false,
+      'captcha failure allowed captchaless retry',
+    );
+    assert(
+      canSubmitReview({ captchaToken: null, allowCaptchalessRetry: true }) ===
+        true,
+      'uncertain retry still required captcha',
+    );
+    assert(
+      canSubmitReview({ captchaToken: null, allowCaptchalessRetry: false }) ===
+        false,
+      'first submit allowed without captcha',
+    );
   });
 
   const failed = results.filter((item) => !item.ok);

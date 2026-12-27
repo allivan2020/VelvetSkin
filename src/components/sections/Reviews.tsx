@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
 import Link from 'next/link';
@@ -10,9 +10,14 @@ import {
   type ApprovedReview,
 } from '@/lib/review-date';
 import {
+  canCloseReviewModal,
+  canSubmitReview,
   createReviewIdempotencyKey,
   fingerprintReviewPayload,
+  keepSubmitErrorAfterCaptchaRefresh,
   readReviewSuccess,
+  shouldAllowCaptchalessRetry,
+  shouldApplyReviewCloseTimer,
 } from '@/lib/review-submit-key';
 
 const TURNSTILE_SITE_KEY =
@@ -52,6 +57,10 @@ const Reviews = ({
   const submittingRef = useRef(false);
   const idempotencyKeyRef = useRef(createReviewIdempotencyKey());
   const payloadFingerprintRef = useRef('');
+  const allowCaptchalessRetryRef = useRef(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const modalSessionRef = useRef(0);
+  const [allowCaptchalessRetry, setAllowCaptchalessRetry] = useState(false);
 
   const loadReviews = async () => {
     setLoadState('loading');
@@ -81,14 +90,35 @@ const Reviews = ({
     }
   };
 
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const closeModal = useCallback(() => {
+    if (!canCloseReviewModal(submittingRef.current || isSending)) return;
+    clearCloseTimer();
+    setIsModalOpen(false);
+  }, [isSending]);
+
+  const openModal = () => {
+    modalSessionRef.current += 1;
+    clearCloseTimer();
+    setIsModalOpen(true);
+  };
+
   useEffect(() => {
     if (!isModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsModalOpen(false);
+      if (e.key === 'Escape') closeModal();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isModalOpen]);
+  }, [isModalOpen, closeModal]);
+
+  useEffect(() => () => clearCloseTimer(), []);
 
   const nextReview = () => {
     if (reviews.length > 0)
@@ -133,7 +163,12 @@ const Reviews = ({
       setSubmitError(t('modal.errors.text'));
       return;
     }
-    if (!captchaToken) {
+    if (
+      !canSubmitReview({
+        captchaToken,
+        allowCaptchalessRetry: allowCaptchalessRetryRef.current,
+      })
+    ) {
       setSubmitError(t('modal.errors.captcha'));
       return;
     }
@@ -144,6 +179,8 @@ const Reviews = ({
       payloadFingerprintRef.current !== fingerprint
     ) {
       idempotencyKeyRef.current = createReviewIdempotencyKey();
+      allowCaptchalessRetryRef.current = false;
+      setAllowCaptchalessRetry(false);
     }
     payloadFingerprintRef.current = fingerprint;
 
@@ -157,7 +194,7 @@ const Reviews = ({
         body: JSON.stringify({
           name,
           text,
-          captcha: captchaToken,
+          captcha: captchaToken || undefined,
           idempotencyKey: idempotencyKeyRef.current,
         }),
       });
@@ -176,14 +213,28 @@ const Reviews = ({
             ? String((data as { code?: unknown }).code || '')
             : '';
         setSubmitError(messageForStatus(response.status, code));
+        const retryWithoutCaptcha = shouldAllowCaptchalessRetry({
+          status: response.status,
+          code,
+        });
+        allowCaptchalessRetryRef.current = retryWithoutCaptcha;
+        setAllowCaptchalessRetry(retryWithoutCaptcha);
         resetCaptcha();
         return;
       }
 
+      allowCaptchalessRetryRef.current = false;
+      setAllowCaptchalessRetry(false);
       idempotencyKeyRef.current = createReviewIdempotencyKey();
       payloadFingerprintRef.current = '';
       setIsSubmitted(true);
-      setTimeout(() => {
+      const session = modalSessionRef.current;
+      clearCloseTimer();
+      closeTimerRef.current = setTimeout(() => {
+        if (!shouldApplyReviewCloseTimer(session, modalSessionRef.current)) {
+          return;
+        }
+        closeTimerRef.current = null;
         setIsModalOpen(false);
         setIsSubmitted(false);
         setFormData({ name: '', text: '' });
@@ -193,6 +244,8 @@ const Reviews = ({
     } catch (error) {
       console.error('Submit error', error);
       setSubmitError(t('modal.errors.network'));
+      allowCaptchalessRetryRef.current = true;
+      setAllowCaptchalessRetry(true);
       resetCaptcha();
     } finally {
       submittingRef.current = false;
@@ -362,7 +415,7 @@ const Reviews = ({
         <div className="text-center mt-6">
           <button
             type="button"
-            onClick={() => setIsModalOpen(true)}
+            onClick={openModal}
             className="glass px-9 py-3.5 font-poppins text-[11px] uppercase tracking-[0.22em] text-brand-ink font-medium rounded-full hover:bg-white/80 transition-all"
           >
             {t('ctaButton')}
@@ -382,9 +435,7 @@ const Reviews = ({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => {
-                if (!submittingRef.current) setIsModalOpen(false);
-              }}
+              onClick={closeModal}
               className="absolute inset-0 bg-brand-ink/50 backdrop-blur-md"
             />
             <motion.div
@@ -395,9 +446,7 @@ const Reviews = ({
             >
               <button
                 type="button"
-                onClick={() => {
-                  if (!submittingRef.current) setIsModalOpen(false);
-                }}
+                onClick={closeModal}
                 aria-label={t('closeAria')}
                 className="absolute top-6 right-6 text-brand-ink/40 hover:text-brand-ink p-2"
               >
@@ -432,6 +481,7 @@ const Reviews = ({
                         required
                         placeholder={t('modal.namePlaceholder')}
                         value={formData.name}
+                        disabled={isSending}
                         onChange={(e) =>
                           setFormData({ ...formData, name: e.target.value })
                         }
@@ -448,6 +498,7 @@ const Reviews = ({
                         placeholder={t('modal.textPlaceholder')}
                         rows={4}
                         value={formData.text}
+                        disabled={isSending}
                         onChange={(e) =>
                           setFormData({ ...formData, text: e.target.value })
                         }
@@ -460,7 +511,12 @@ const Reviews = ({
                         siteKey={TURNSTILE_SITE_KEY}
                         onSuccess={(token) => {
                           setCaptchaToken(token);
-                          setSubmitError(null);
+                          setSubmitError((current) =>
+                            keepSubmitErrorAfterCaptchaRefresh(
+                              current,
+                              t('modal.errors.captcha'),
+                            ),
+                          );
                         }}
                         onError={() => {
                           setCaptchaToken(null);
@@ -484,7 +540,13 @@ const Reviews = ({
                     )}
                     <button
                       type="submit"
-                      disabled={isSending || !captchaToken}
+                      disabled={
+                        isSending ||
+                        !canSubmitReview({
+                          captchaToken,
+                          allowCaptchalessRetry,
+                        })
+                      }
                       className="btn-primary mt-2 w-full disabled:opacity-50"
                     >
                       {isSending ? t('modal.sending') : t('modal.send')}
