@@ -163,17 +163,20 @@ const QuizModal = ({ isOpen, onClose, onSubmit }: QuizModalProps) => {
       });
 
       if (!result.ok || !result.id) {
-        throw new Error(result.error || t('errors.server'));
+        setErrors((prev) => ({
+          ...prev,
+          submit: result.error || t('errors.server'),
+        }));
+        setCaptchaToken(null);
+        turnstileRef.current?.reset();
+        return;
       }
 
       resetForm();
       onClose();
     } catch (error) {
-      const message =
-        error instanceof Error && error.message
-          ? error.message
-          : t('errors.server');
-      setErrors((prev) => ({ ...prev, submit: message }));
+      console.error('Quiz submit error:', error);
+      setErrors((prev) => ({ ...prev, submit: t('errors.network') }));
       setCaptchaToken(null);
       turnstileRef.current?.reset();
     } finally {

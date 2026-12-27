@@ -9,9 +9,14 @@ import QuizModal, {
   type QuizSubmitResult,
 } from '@/components/ui/QuizModal';
 import { readLeadSuccess } from '@/lib/lead-submit-key';
+import {
+  classifyLeadSubmitFailure,
+  leadSubmitErrorMessageKey,
+} from '@/lib/lead-submit-error';
 
 const About = () => {
   const t = useTranslations('About');
+  const tQuiz = useTranslations('Quiz');
   const [isQuizOpen, setIsQuizOpen] = useState(false);
 
   const handleQuizSubmit = async (
@@ -43,11 +48,12 @@ const About = () => {
 
       const leadId = readLeadSuccess(body);
       if (!response.ok || !leadId) {
-        toast.error(t('messages.error'), { id: toastId });
-        const error =
-          body && typeof body === 'object' && 'error' in body
-            ? String((body as { error?: unknown }).error || t('messages.error'))
-            : t('messages.error');
+        const kind = classifyLeadSubmitFailure({
+          status: response.status,
+          body,
+        });
+        const error = tQuiz(leadSubmitErrorMessageKey(kind));
+        toast.error(error, { id: toastId });
         return { ok: false, error };
       }
 
@@ -55,8 +61,9 @@ const About = () => {
       return { ok: true, id: leadId };
     } catch (error) {
       console.error('Submit error:', error);
-      toast.error(t('messages.error'), { id: toastId });
-      return { ok: false, error: t('messages.error') };
+      const message = tQuiz('errors.network');
+      toast.error(message, { id: toastId });
+      return { ok: false, error: message };
     }
   };
 

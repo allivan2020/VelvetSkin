@@ -11,6 +11,12 @@ import {
   fingerprintLeadPayload,
   readLeadSuccess,
 } from '@/lib/lead-submit-key';
+import {
+  classifyLeadSubmitFailure,
+  leadSubmitErrorMessageKey,
+  nextBookingCaptchaErrorAfterTurnstileEvent,
+  shouldApplyBookingSessionTimer,
+} from '@/lib/lead-submit-error';
 
 const TURNSTILE_SITE_KEY =
   process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '0x4AAAAAACppbzwvZa1GFBX5';
@@ -24,6 +30,12 @@ const BookingModal = () => {
   const submittingRef = useRef(false);
   const idempotencyKeyRef = useRef(createLeadIdempotencyKey());
   const payloadFingerprintRef = useRef('');
+  const modalSessionRef = useRef(0);
+  const isOpenRef = useRef(false);
+  const successCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [isOpen, setIsOpen] = useState(false);
   const [status, setStatus] = useState<
@@ -37,34 +49,77 @@ const BookingModal = () => {
   const [preferredTime, setPreferredTime] = useState<PreferredTime>('');
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [captchaError, setCaptchaError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const clearBookingTimers = useCallback(() => {
+    if (successCloseTimerRef.current) {
+      clearTimeout(successCloseTimerRef.current);
+      successCloseTimerRef.current = null;
+    }
+    if (resetTimerRef.current) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+  }, []);
+
+  const resetFormState = useCallback(() => {
+    setStatus('idle');
+    setCaptchaToken(null);
+    setValidationError(null);
+    setCaptchaError(null);
+    setSubmitError(null);
+    setPreferredTime('');
+    setFormData({ name: '', phone: '+380', service: '' });
+    submittingRef.current = false;
+    payloadFingerprintRef.current = '';
+    idempotencyKeyRef.current = createLeadIdempotencyKey();
+    turnstileRef.current?.reset();
+  }, []);
+
+  const openModal = useCallback(() => {
+    if (isOpenRef.current) return;
+    clearBookingTimers();
+    modalSessionRef.current += 1;
+    resetFormState();
+    isOpenRef.current = true;
+    setIsOpen(true);
+  }, [clearBookingTimers, resetFormState]);
 
   const closeModal = useCallback(() => {
     if (submittingRef.current) return;
+    const session = modalSessionRef.current;
+    clearBookingTimers();
+    isOpenRef.current = false;
     setIsOpen(false);
-    setTimeout(() => {
-      setStatus('idle');
-      setCaptchaToken(null);
-      setValidationError(null);
-      setPreferredTime('');
-      setFormData({ name: '', phone: '+380', service: '' });
-      submittingRef.current = false;
-      payloadFingerprintRef.current = '';
-      idempotencyKeyRef.current = createLeadIdempotencyKey();
-      turnstileRef.current?.reset();
+    resetTimerRef.current = setTimeout(() => {
+      if (
+        !shouldApplyBookingSessionTimer(session, modalSessionRef.current)
+      ) {
+        return;
+      }
+      resetTimerRef.current = null;
+      resetFormState();
     }, 300);
-  }, []);
+  }, [clearBookingTimers, resetFormState]);
 
   useEffect(() => {
     const handleGlobalClick = (e: MouseEvent) => {
       const anchor = (e.target as HTMLElement)?.closest('a');
       if (anchor?.getAttribute('href') === '#booking-modal') {
         e.preventDefault();
-        setIsOpen(true);
+        openModal();
       }
     };
     document.addEventListener('click', handleGlobalClick);
     return () => document.removeEventListener('click', handleGlobalClick);
-  }, []);
+  }, [openModal]);
+
+  useEffect(() => {
+    return () => {
+      clearBookingTimers();
+    };
+  }, [clearBookingTimers]);
 
   useEffect(() => {
     document.body.style.overflow = isOpen ? 'hidden' : '';
@@ -91,6 +146,7 @@ const BookingModal = () => {
     e.preventDefault();
     if (submittingRef.current || status === 'loading') return;
     setValidationError(null);
+    setCaptchaError(null);
 
     if (formData.phone.length < 13) {
       setValidationError(t('errors.phone'));
@@ -103,7 +159,7 @@ const BookingModal = () => {
     }
 
     if (!captchaToken) {
-      setValidationError(t('errors.captcha'));
+      setCaptchaError(t('errors.captcha'));
       return;
     }
 
@@ -125,6 +181,7 @@ const BookingModal = () => {
 
     submittingRef.current = true;
     setStatus('loading');
+    setSubmitError(null);
 
     try {
       const res = await fetch('/api/leads', {
@@ -146,20 +203,36 @@ const BookingModal = () => {
 
       const leadId = readLeadSuccess(data);
       if (!res.ok || !leadId) {
-        const message =
-          data && typeof data === 'object' && 'error' in data
-            ? String((data as { error?: unknown }).error || '')
-            : '';
-        throw new Error(message || 'Server error');
+        const kind = classifyLeadSubmitFailure({
+          status: res.status,
+          body: data,
+        });
+        setSubmitError(t(leadSubmitErrorMessageKey(kind)));
+        setStatus('idle');
+        setCaptchaToken(null);
+        turnstileRef.current?.reset();
+        return;
       }
 
       idempotencyKeyRef.current = createLeadIdempotencyKey();
       payloadFingerprintRef.current = '';
+      setSubmitError(null);
       setStatus('success');
-      setTimeout(closeModal, 8000);
+      const session = modalSessionRef.current;
+      clearBookingTimers();
+      successCloseTimerRef.current = setTimeout(() => {
+        if (
+          !shouldApplyBookingSessionTimer(session, modalSessionRef.current)
+        ) {
+          return;
+        }
+        successCloseTimerRef.current = null;
+        closeModal();
+      }, 8000);
     } catch (error) {
       console.error('Submit error:', error);
-      setStatus('error');
+      setSubmitError(t('errors.network'));
+      setStatus('idle');
       setCaptchaToken(null);
       turnstileRef.current?.reset();
     } finally {
@@ -341,14 +414,34 @@ const BookingModal = () => {
                       siteKey={TURNSTILE_SITE_KEY}
                       onSuccess={(token) => {
                         setCaptchaToken(token);
-                        setValidationError(null);
-                        if (status === 'error') setStatus('idle');
+                        setCaptchaError((current) =>
+                          nextBookingCaptchaErrorAfterTurnstileEvent(
+                            'success',
+                            t('errors.captcha'),
+                            current,
+                          ),
+                        );
                       }}
                       onError={() => {
                         setCaptchaToken(null);
-                        setValidationError(t('errors.captcha'));
+                        setCaptchaError((current) =>
+                          nextBookingCaptchaErrorAfterTurnstileEvent(
+                            'error',
+                            t('errors.captcha'),
+                            current,
+                          ),
+                        );
                       }}
-                      onExpire={() => setCaptchaToken(null)}
+                      onExpire={() => {
+                        setCaptchaToken(null);
+                        setCaptchaError((current) =>
+                          nextBookingCaptchaErrorAfterTurnstileEvent(
+                            'expire',
+                            t('errors.captcha'),
+                            current,
+                          ),
+                        );
+                      }}
                       options={{
                         theme: 'light',
                         retry: 'auto',
@@ -357,14 +450,30 @@ const BookingModal = () => {
                     />
                   </div>
 
-                  {(status === 'error' || validationError) && (
+                  {(validationError || captchaError || submitError) && (
                     <motion.div
                       initial={{ opacity: 0 }}
                       animate={{ opacity: 1 }}
-                      className="flex items-center justify-center gap-2 text-red-500 text-sm font-medium bg-red-50/80 p-3 rounded-xl"
+                      className="flex flex-col items-center justify-center gap-2 text-red-500 text-sm font-medium bg-red-50/80 p-3 rounded-xl"
                     >
-                      <AlertCircle size={16} />
-                      <span>{validationError || t('errors.server')}</span>
+                      {validationError && (
+                        <div className="flex items-center justify-center gap-2" data-error="validation">
+                          <AlertCircle size={16} />
+                          <span>{validationError}</span>
+                        </div>
+                      )}
+                      {captchaError && (
+                        <div className="flex items-center justify-center gap-2" data-error="captcha">
+                          <AlertCircle size={16} />
+                          <span>{captchaError}</span>
+                        </div>
+                      )}
+                      {submitError && (
+                        <div className="flex items-center justify-center gap-2" data-error="submit">
+                          <AlertCircle size={16} />
+                          <span>{submitError}</span>
+                        </div>
+                      )}
                     </motion.div>
                   )}
 
