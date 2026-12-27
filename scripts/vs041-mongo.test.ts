@@ -500,7 +500,12 @@ async function main() {
           'Content-Type': 'application/json',
           'x-forwarded-for': '10.4.1.2',
         },
-        body: JSON.stringify({ name: 'Ira', text: 'Дуже сподобалось' }),
+        body: JSON.stringify({
+          name: 'Ira',
+          text: 'Дуже сподобалось',
+          captcha: `tok-${randomUUID()}`,
+          idempotencyKey: randomUUID(),
+        }),
       }),
     );
     const postBody = (await postResponse.json()) as { error?: string };

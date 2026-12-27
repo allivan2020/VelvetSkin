@@ -5,6 +5,7 @@ export interface IReview extends Document {
   text: string;
   source: string;
   isApproved: boolean;
+  idempotencyKey?: string | null;
   createdAt: Date;
 }
 
@@ -14,6 +15,8 @@ const ReviewSchema: Schema = new Schema(
     text: { type: String, required: true },
     source: { type: String, default: 'Сайт' },
     isApproved: { type: Boolean, default: false },
+    /** Public submission key. Uniqueness lives on ReviewIdempotency._id. */
+    idempotencyKey: { type: String, default: null },
   },
   { timestamps: true },
 );

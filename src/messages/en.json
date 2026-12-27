@@ -119,7 +119,19 @@
       "send": "Submit",
       "sending": "Sending...",
       "successTitle": "Thank you!",
-      "successText": "Your review has been submitted and will appear after moderation."
+      "successText": "Your review has been sent for moderation and will appear after approval.",
+      "errors": {
+        "name": "Please enter your name.",
+        "text": "The review must contain 3 to 2000 characters.",
+        "invalid": "Please check the name and review text.",
+        "captcha": "Please confirm you are not a robot and try again.",
+        "conflict": "This review was already submitted with different data. Change the text or refresh the page.",
+        "inProgress": "The review is still being saved. Please wait and try again.",
+        "rateLimit": "Too many attempts. Please wait a minute and try again.",
+        "unavailable": "The service is temporarily unavailable. Please try later.",
+        "network": "No connection. Check your internet and submit the review again.",
+        "server": "The review could not be sent. Please try again."
+      }
     }
   },
   "FAQ": {

@@ -1,13 +1,27 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
 import Link from 'next/link';
 import { useTranslations } from 'next-intl';
 import {
   formatReviewDateUTC,
   type ApprovedReview,
 } from '@/lib/review-date';
+import {
+  canSubmitReview,
+  captchalessRetryAllowed,
+  createReviewIdempotencyKey,
+  fingerprintReviewPayload,
+  nextCaptchaErrorAfterTurnstileEvent,
+  reviewModalCloseAction,
+  reviewSubmitOutcome,
+  shouldApplyReviewCloseTimer,
+} from '@/lib/review-submit-key';
+
+const TURNSTILE_SITE_KEY =
+  process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '0x4AAAAAACppbzwvZa1GFBX5';
 
 interface ReviewType {
   _id: string;
@@ -37,6 +51,18 @@ const Reviews = ({
   const [isSending, setIsSending] = useState(false);
   const [formData, setFormData] = useState({ name: '', text: '' });
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [captchaError, setCaptchaError] = useState<string | null>(null);
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileInstance>(null);
+  const submittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(createReviewIdempotencyKey());
+  const payloadFingerprintRef = useRef('');
+  const captchalessFingerprintRef = useRef('');
+  const allowCaptchalessRetryRef = useRef(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const modalSessionRef = useRef(0);
+  const [allowCaptchalessRetry, setAllowCaptchalessRetry] = useState(false);
 
   const loadReviews = async () => {
     setLoadState('loading');
@@ -66,14 +92,82 @@ const Reviews = ({
     }
   };
 
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const finishSuccessfulSession = useCallback(() => {
+    clearCloseTimer();
+    modalSessionRef.current += 1;
+    setIsSubmitted(false);
+    setFormData({ name: '', text: '' });
+    setSubmitError(null);
+    setCaptchaError(null);
+    setCaptchaToken(null);
+    turnstileRef.current?.reset();
+    idempotencyKeyRef.current = createReviewIdempotencyKey();
+    payloadFingerprintRef.current = '';
+    captchalessFingerprintRef.current = '';
+    allowCaptchalessRetryRef.current = false;
+    setAllowCaptchalessRetry(false);
+  }, []);
+
+  const closeModal = useCallback(() => {
+    const action = reviewModalCloseAction({
+      isSending: submittingRef.current || isSending,
+      isSubmitted,
+    });
+    if (action === 'block') return;
+    if (action === 'reset-success') {
+      finishSuccessfulSession();
+    } else {
+      clearCloseTimer();
+    }
+    setIsModalOpen(false);
+  }, [finishSuccessfulSession, isSending, isSubmitted]);
+
+  const openModal = () => {
+    modalSessionRef.current += 1;
+    clearCloseTimer();
+    if (isSubmitted) {
+      finishSuccessfulSession();
+    }
+    setIsModalOpen(true);
+  };
+
+  const syncCaptchalessRetry = (name: string, text: string) => {
+    const currentFingerprint = fingerprintReviewPayload({ name, text });
+    const allowed = captchalessRetryAllowed({
+      allowCaptchalessRetry: allowCaptchalessRetryRef.current,
+      retryFingerprint: captchalessFingerprintRef.current,
+      currentFingerprint,
+    });
+    if (allowCaptchalessRetryRef.current && !allowed) {
+      allowCaptchalessRetryRef.current = false;
+      setAllowCaptchalessRetry(false);
+    } else if (
+      !allowCaptchalessRetryRef.current &&
+      captchalessFingerprintRef.current &&
+      captchalessFingerprintRef.current === currentFingerprint
+    ) {
+      allowCaptchalessRetryRef.current = true;
+      setAllowCaptchalessRetry(true);
+    }
+  };
+
   useEffect(() => {
     if (!isModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsModalOpen(false);
+      if (e.key === 'Escape') closeModal();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isModalOpen]);
+  }, [isModalOpen, closeModal]);
+
+  useEffect(() => () => clearCloseTimer(), []);
 
   const nextReview = () => {
     if (reviews.length > 0)
@@ -84,29 +178,139 @@ const Reviews = ({
       setActiveIndex((prev) => (prev - 1 + reviews.length) % reviews.length);
   };
 
+  const resetCaptcha = () => {
+    setCaptchaToken(null);
+    turnstileRef.current?.reset();
+  };
+
+  const messageForStatus = (
+    status: number,
+    code?: string,
+  ): string => {
+    if (status === 400) return t('modal.errors.invalid');
+    if (status === 403) return t('modal.errors.captcha');
+    if (status === 409 && code === 'REVIEW_IN_PROGRESS') {
+      return t('modal.errors.inProgress');
+    }
+    if (status === 409) return t('modal.errors.conflict');
+    if (status === 429) return t('modal.errors.rateLimit');
+    if (status === 503) return t('modal.errors.unavailable');
+    return t('modal.errors.server');
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSending) return;
+    if (submittingRef.current || isSending) return;
 
+    const name = formData.name.trim();
+    const text = formData.text.trim();
+    if (!name || name.length > 100) {
+      setSubmitError(t('modal.errors.name'));
+      return;
+    }
+    if (text.length < 3 || text.length > 2000) {
+      setSubmitError(t('modal.errors.text'));
+      return;
+    }
+    const fingerprint = fingerprintReviewPayload({ name, text });
+    const retryWithoutCaptcha = captchalessRetryAllowed({
+      allowCaptchalessRetry: allowCaptchalessRetryRef.current,
+      retryFingerprint: captchalessFingerprintRef.current,
+      currentFingerprint: fingerprint,
+    });
+    if (
+      !canSubmitReview({
+        captchaToken,
+        allowCaptchalessRetry: retryWithoutCaptcha,
+      })
+    ) {
+      setCaptchaError(t('modal.errors.captcha'));
+      return;
+    }
+
+    if (
+      payloadFingerprintRef.current &&
+      payloadFingerprintRef.current !== fingerprint
+    ) {
+      idempotencyKeyRef.current = createReviewIdempotencyKey();
+      allowCaptchalessRetryRef.current = false;
+      captchalessFingerprintRef.current = '';
+      setAllowCaptchalessRetry(false);
+    }
+    payloadFingerprintRef.current = fingerprint;
+
+    submittingRef.current = true;
     setIsSending(true);
+    setSubmitError(null);
+    setCaptchaError(null);
     try {
       const response = await fetch('/api/reviews', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({
+          name,
+          text,
+          captcha: captchaToken || undefined,
+          idempotencyKey: idempotencyKeyRef.current,
+        }),
       });
 
-      if (response.ok) {
-        setIsSubmitted(true);
-        setTimeout(() => {
-          setIsModalOpen(false);
-          setIsSubmitted(false);
-          setFormData({ name: '', text: '' });
-        }, 3000);
+      let data: unknown = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
       }
+
+      const code =
+        data && typeof data === 'object' && 'code' in data
+          ? String((data as { code?: unknown }).code || '')
+          : '';
+      const outcome = reviewSubmitOutcome({
+        status: response.status,
+        body: data,
+        code,
+      });
+      if (!outcome.successId) {
+        setSubmitError(
+          outcome.uncertain
+            ? t('modal.errors.server')
+            : messageForStatus(response.status, code),
+        );
+        allowCaptchalessRetryRef.current = outcome.allowCaptchalessRetry;
+        captchalessFingerprintRef.current = outcome.allowCaptchalessRetry
+          ? fingerprint
+          : '';
+        setAllowCaptchalessRetry(outcome.allowCaptchalessRetry);
+        resetCaptcha();
+        return;
+      }
+
+      allowCaptchalessRetryRef.current = false;
+      captchalessFingerprintRef.current = '';
+      setAllowCaptchalessRetry(false);
+      idempotencyKeyRef.current = createReviewIdempotencyKey();
+      payloadFingerprintRef.current = '';
+      setIsSubmitted(true);
+      const session = modalSessionRef.current;
+      clearCloseTimer();
+      closeTimerRef.current = setTimeout(() => {
+        if (!shouldApplyReviewCloseTimer(session, modalSessionRef.current)) {
+          return;
+        }
+        closeTimerRef.current = null;
+        finishSuccessfulSession();
+        setIsModalOpen(false);
+      }, 3000);
     } catch (error) {
       console.error('Submit error', error);
+      setSubmitError(t('modal.errors.network'));
+      allowCaptchalessRetryRef.current = true;
+      captchalessFingerprintRef.current = fingerprint;
+      setAllowCaptchalessRetry(true);
+      resetCaptcha();
     } finally {
+      submittingRef.current = false;
       setIsSending(false);
     }
   };
@@ -273,7 +477,7 @@ const Reviews = ({
         <div className="text-center mt-6">
           <button
             type="button"
-            onClick={() => setIsModalOpen(true)}
+            onClick={openModal}
             className="glass px-9 py-3.5 font-poppins text-[11px] uppercase tracking-[0.22em] text-brand-ink font-medium rounded-full hover:bg-white/80 transition-all"
           >
             {t('ctaButton')}
@@ -293,7 +497,7 @@ const Reviews = ({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setIsModalOpen(false)}
+              onClick={closeModal}
               className="absolute inset-0 bg-brand-ink/50 backdrop-blur-md"
             />
             <motion.div
@@ -304,7 +508,7 @@ const Reviews = ({
             >
               <button
                 type="button"
-                onClick={() => setIsModalOpen(false)}
+                onClick={closeModal}
                 aria-label={t('closeAria')}
                 className="absolute top-6 right-6 text-brand-ink/40 hover:text-brand-ink p-2"
               >
@@ -339,9 +543,12 @@ const Reviews = ({
                         required
                         placeholder={t('modal.namePlaceholder')}
                         value={formData.name}
-                        onChange={(e) =>
-                          setFormData({ ...formData, name: e.target.value })
-                        }
+                        disabled={isSending}
+                        onChange={(e) => {
+                          const name = e.target.value;
+                          setFormData({ ...formData, name });
+                          syncCaptchalessRetry(name, formData.text);
+                        }}
                         className="w-full px-5 py-4 rounded-2xl bg-white/70 border border-brand-line focus:border-brand-bronze outline-none text-[13px]"
                       />
                     </div>
@@ -355,15 +562,80 @@ const Reviews = ({
                         placeholder={t('modal.textPlaceholder')}
                         rows={4}
                         value={formData.text}
-                        onChange={(e) =>
-                          setFormData({ ...formData, text: e.target.value })
-                        }
+                        disabled={isSending}
+                        onChange={(e) => {
+                          const text = e.target.value;
+                          setFormData({ ...formData, text });
+                          syncCaptchalessRetry(formData.name, text);
+                        }}
                         className="w-full px-5 py-4 rounded-2xl bg-white/70 border border-brand-line focus:border-brand-bronze outline-none text-[13px] resize-none"
                       />
                     </div>
+                    <div className="flex justify-center min-h-[65px]">
+                      <Turnstile
+                        ref={turnstileRef}
+                        siteKey={TURNSTILE_SITE_KEY}
+                        onSuccess={(token) => {
+                          setCaptchaToken(token);
+                          setCaptchaError(
+                            nextCaptchaErrorAfterTurnstileEvent(
+                              'success',
+                              t('modal.errors.captcha'),
+                            ),
+                          );
+                        }}
+                        onError={() => {
+                          setCaptchaToken(null);
+                          setCaptchaError(
+                            nextCaptchaErrorAfterTurnstileEvent(
+                              'error',
+                              t('modal.errors.captcha'),
+                            ),
+                          );
+                        }}
+                        onExpire={() => {
+                          setCaptchaToken(null);
+                          setCaptchaError(
+                            nextCaptchaErrorAfterTurnstileEvent(
+                              'expire',
+                              t('modal.errors.captcha'),
+                            ),
+                          );
+                        }}
+                        options={{
+                          theme: 'light',
+                          retry: 'auto',
+                          refreshExpired: 'auto',
+                        }}
+                      />
+                    </div>
+                    {submitError && (
+                      <p
+                        role="alert"
+                        data-error="submit"
+                        className="text-center text-sm text-red-600 bg-red-50/80 rounded-xl px-3 py-2"
+                      >
+                        {submitError}
+                      </p>
+                    )}
+                    {captchaError && (
+                      <p
+                        role="alert"
+                        data-error="captcha"
+                        className="text-center text-sm text-red-600 bg-red-50/80 rounded-xl px-3 py-2"
+                      >
+                        {captchaError}
+                      </p>
+                    )}
                     <button
                       type="submit"
-                      disabled={isSending}
+                      disabled={
+                        isSending ||
+                        !canSubmitReview({
+                          captchaToken,
+                          allowCaptchalessRetry,
+                        })
+                      }
                       className="btn-primary mt-2 w-full disabled:opacity-50"
                     >
                       {isSending ? t('modal.sending') : t('modal.send')}
