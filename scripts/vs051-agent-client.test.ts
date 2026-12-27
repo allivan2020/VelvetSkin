@@ -380,6 +380,85 @@ async function main() {
     assert(freshB?.nextAppointment === '2027-06-02', 'client B changed');
   });
 
+  await run('F1 telegram username is not treated as a phone fragment', async () => {
+    const anna = await Client.create({
+      name: 'Anna Telegram',
+      phone: '@anna741852',
+      nextAppointment: '2027-08-01',
+      nextAppointmentTime: '11:00',
+    });
+    const ira = await Client.create({
+      name: 'Ira Phone',
+      phone: '+380 67 333 22 11',
+      nextAppointment: '2027-08-02',
+      nextAppointmentTime: '12:00',
+    });
+
+    const fragment = await askSet('741852');
+    assert(
+      fragment.proposal?.clientId !== String(anna._id),
+      'digit fragment matched telegram username',
+    );
+    const other = await askSet('@other741852');
+    assert(!other.proposal, 'missing username fell back to another client');
+    assert(
+      String(other.reply || '').includes('не знайдено'),
+      `missing username reply ${other.reply}`,
+    );
+
+    const exact = await askSet('@anna741852');
+    assert(exact.proposal?.clientId === String(anna._id), 'exact username');
+    const cased = await askClear('@Anna741852');
+    assert(cased.proposal?.clientId === String(anna._id), 'username case');
+    const phone = await askSet('+380 67 333 22 11');
+    assert(phone.proposal?.clientId === String(ira._id), 'ira exact phone');
+
+    await Client.deleteOne({ _id: anna._id });
+    const afterDelete = await askClear('@anna741852');
+    assert(!afterDelete.proposal, 'deleted username proposed Ira');
+    const iraFresh = await Client.findById(ira._id).lean();
+    assert(iraFresh?.nextAppointment === '2027-08-02', 'Ira calendar changed');
+  });
+
+  await run('F1 telegram username without digits and duplicate usernames', async () => {
+    const plain = await Client.create({
+      name: 'Plain Telegram',
+      phone: '@velvetmaster',
+    });
+    const named = await Client.create({
+      name: 'Olena 123456',
+      phone: '380671110099',
+    });
+    const byUsername = await askSet('@velvetmaster');
+    assert(byUsername.proposal?.clientId === String(plain._id), 'username without digits');
+    const byName = await askSet('Olena 123456');
+    assert(byName.proposal?.clientId === String(named._id), 'name with digits');
+
+    const twinA = await Client.create({
+      name: 'Twin A',
+      phone: '@sameuser',
+      nextAppointment: '2027-08-03',
+      nextAppointmentTime: '10:00',
+    });
+    const twinB = await Client.create({
+      name: 'Twin B',
+      phone: '@SameUser',
+      nextAppointment: '2027-08-04',
+      nextAppointmentTime: '10:30',
+    });
+    const setTwin = await askSet('@sameuser');
+    const clearTwin = await askClear('@sameuser');
+    assert(!setTwin.proposal && !clearTwin.proposal, 'duplicate username proposed');
+    assert(
+      String(setTwin.reply || '').includes('кілька клієнтів'),
+      `duplicate username reply ${setTwin.reply}`,
+    );
+    const freshA = await Client.findById(twinA._id).lean();
+    const freshB = await Client.findById(twinB._id).lean();
+    assert(freshA?.nextAppointment === '2027-08-03', 'twin A calendar changed');
+    assert(freshB?.nextAppointment === '2027-08-04', 'twin B calendar changed');
+  });
+
   await run('client 50000 is resolved and lookup stays bounded', async () => {
     const docs = Array.from({ length: 50000 }, (_, i) => ({
       name: `Perf Client ${i + 1}`,

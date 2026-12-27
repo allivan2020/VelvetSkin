@@ -250,6 +250,26 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function isTelegramContact(value: string): boolean {
+  return value.trim().startsWith('@');
+}
+
+function isTelegramQuery(value: string): boolean {
+  return value.trim().startsWith('@');
+}
+
+function normalizeTelegram(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+/** Phone queries may contain digits and common phone punctuation only. */
+function isPhoneQuery(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('@')) return false;
+  if (!/^\+?[\d\s\-().]+$/.test(trimmed)) return false;
+  return normalizePhone(trimmed).length >= 6;
+}
+
 function resolutionFromMatches(matches: LeanClient[]): ClientResolution {
   if (matches.length === 1) {
     return { status: 'found', client: matches[0] };
@@ -272,7 +292,9 @@ async function collectPhoneMatches(
 
   try {
     for await (const doc of cursor) {
-      const phoneDigits = normalizePhone(String(doc.phone || ''));
+      const stored = String(doc.phone || '');
+      if (isTelegramContact(stored)) continue;
+      const phoneDigits = normalizePhone(stored);
       const hit =
         mode === 'exact'
           ? phoneDigits === digits
@@ -323,6 +345,33 @@ async function findNameMatches(
   return matches;
 }
 
+async function findTelegramMatches(query: string): Promise<LeanClient[]> {
+  const wanted = normalizeTelegram(query);
+  const matches: LeanClient[] = [];
+  const cursor = Client.find({})
+    .select(CLIENT_LOOKUP_PROJECTION)
+    .lean()
+    .cursor();
+
+  try {
+    for await (const doc of cursor) {
+      const stored = String(doc.phone || '');
+      if (!isTelegramContact(stored)) continue;
+      if (normalizeTelegram(stored) !== wanted) continue;
+      matches.push({
+        _id: doc._id,
+        name: String(doc.name || ''),
+        phone: stored,
+      });
+      if (matches.length >= CLIENT_MATCH_LIMIT) break;
+    }
+  } finally {
+    await cursor.close();
+  }
+
+  return matches;
+}
+
 /**
  * Resolve a CRM client for calendar proposals against the whole collection.
  * Document order is never used as a tie-breaker.
@@ -335,9 +384,13 @@ export async function resolveCrmClient(
 
   try {
     await connectToDatabase();
-    const digits = normalizePhone(trimmed);
 
-    if (digits.length >= 6) {
+    if (isTelegramQuery(trimmed)) {
+      return resolutionFromMatches(await findTelegramMatches(trimmed));
+    }
+
+    if (isPhoneQuery(trimmed)) {
+      const digits = normalizePhone(trimmed);
       const exactPhone = resolutionFromMatches(
         await collectPhoneMatches(digits, 'exact'),
       );
