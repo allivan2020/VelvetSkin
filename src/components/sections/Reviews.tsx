@@ -10,13 +10,13 @@ import {
   type ApprovedReview,
 } from '@/lib/review-date';
 import {
-  canCloseReviewModal,
   canSubmitReview,
+  captchalessRetryAllowed,
   createReviewIdempotencyKey,
   fingerprintReviewPayload,
-  keepSubmitErrorAfterCaptchaRefresh,
-  readReviewSuccess,
-  shouldAllowCaptchalessRetry,
+  nextCaptchaErrorAfterTurnstileEvent,
+  reviewModalCloseAction,
+  reviewSubmitOutcome,
   shouldApplyReviewCloseTimer,
 } from '@/lib/review-submit-key';
 
@@ -52,11 +52,13 @@ const Reviews = ({
   const [formData, setFormData] = useState({ name: '', text: '' });
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [captchaError, setCaptchaError] = useState<string | null>(null);
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const turnstileRef = useRef<TurnstileInstance>(null);
   const submittingRef = useRef(false);
   const idempotencyKeyRef = useRef(createReviewIdempotencyKey());
   const payloadFingerprintRef = useRef('');
+  const captchalessFingerprintRef = useRef('');
   const allowCaptchalessRetryRef = useRef(false);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modalSessionRef = useRef(0);
@@ -97,16 +99,63 @@ const Reviews = ({
     }
   };
 
-  const closeModal = useCallback(() => {
-    if (!canCloseReviewModal(submittingRef.current || isSending)) return;
+  const finishSuccessfulSession = useCallback(() => {
     clearCloseTimer();
+    modalSessionRef.current += 1;
+    setIsSubmitted(false);
+    setFormData({ name: '', text: '' });
+    setSubmitError(null);
+    setCaptchaError(null);
+    setCaptchaToken(null);
+    turnstileRef.current?.reset();
+    idempotencyKeyRef.current = createReviewIdempotencyKey();
+    payloadFingerprintRef.current = '';
+    captchalessFingerprintRef.current = '';
+    allowCaptchalessRetryRef.current = false;
+    setAllowCaptchalessRetry(false);
+  }, []);
+
+  const closeModal = useCallback(() => {
+    const action = reviewModalCloseAction({
+      isSending: submittingRef.current || isSending,
+      isSubmitted,
+    });
+    if (action === 'block') return;
+    if (action === 'reset-success') {
+      finishSuccessfulSession();
+    } else {
+      clearCloseTimer();
+    }
     setIsModalOpen(false);
-  }, [isSending]);
+  }, [finishSuccessfulSession, isSending, isSubmitted]);
 
   const openModal = () => {
     modalSessionRef.current += 1;
     clearCloseTimer();
+    if (isSubmitted) {
+      finishSuccessfulSession();
+    }
     setIsModalOpen(true);
+  };
+
+  const syncCaptchalessRetry = (name: string, text: string) => {
+    const currentFingerprint = fingerprintReviewPayload({ name, text });
+    const allowed = captchalessRetryAllowed({
+      allowCaptchalessRetry: allowCaptchalessRetryRef.current,
+      retryFingerprint: captchalessFingerprintRef.current,
+      currentFingerprint,
+    });
+    if (allowCaptchalessRetryRef.current && !allowed) {
+      allowCaptchalessRetryRef.current = false;
+      setAllowCaptchalessRetry(false);
+    } else if (
+      !allowCaptchalessRetryRef.current &&
+      captchalessFingerprintRef.current &&
+      captchalessFingerprintRef.current === currentFingerprint
+    ) {
+      allowCaptchalessRetryRef.current = true;
+      setAllowCaptchalessRetry(true);
+    }
   };
 
   useEffect(() => {
@@ -163,23 +212,29 @@ const Reviews = ({
       setSubmitError(t('modal.errors.text'));
       return;
     }
+    const fingerprint = fingerprintReviewPayload({ name, text });
+    const retryWithoutCaptcha = captchalessRetryAllowed({
+      allowCaptchalessRetry: allowCaptchalessRetryRef.current,
+      retryFingerprint: captchalessFingerprintRef.current,
+      currentFingerprint: fingerprint,
+    });
     if (
       !canSubmitReview({
         captchaToken,
-        allowCaptchalessRetry: allowCaptchalessRetryRef.current,
+        allowCaptchalessRetry: retryWithoutCaptcha,
       })
     ) {
-      setSubmitError(t('modal.errors.captcha'));
+      setCaptchaError(t('modal.errors.captcha'));
       return;
     }
 
-    const fingerprint = fingerprintReviewPayload({ name, text });
     if (
       payloadFingerprintRef.current &&
       payloadFingerprintRef.current !== fingerprint
     ) {
       idempotencyKeyRef.current = createReviewIdempotencyKey();
       allowCaptchalessRetryRef.current = false;
+      captchalessFingerprintRef.current = '';
       setAllowCaptchalessRetry(false);
     }
     payloadFingerprintRef.current = fingerprint;
@@ -187,6 +242,7 @@ const Reviews = ({
     submittingRef.current = true;
     setIsSending(true);
     setSubmitError(null);
+    setCaptchaError(null);
     try {
       const response = await fetch('/api/reviews', {
         method: 'POST',
@@ -206,24 +262,32 @@ const Reviews = ({
         data = null;
       }
 
-      const reviewId = readReviewSuccess(data);
-      if (!response.ok || !reviewId) {
-        const code =
-          data && typeof data === 'object' && 'code' in data
-            ? String((data as { code?: unknown }).code || '')
-            : '';
-        setSubmitError(messageForStatus(response.status, code));
-        const retryWithoutCaptcha = shouldAllowCaptchalessRetry({
-          status: response.status,
-          code,
-        });
-        allowCaptchalessRetryRef.current = retryWithoutCaptcha;
-        setAllowCaptchalessRetry(retryWithoutCaptcha);
+      const code =
+        data && typeof data === 'object' && 'code' in data
+          ? String((data as { code?: unknown }).code || '')
+          : '';
+      const outcome = reviewSubmitOutcome({
+        status: response.status,
+        body: data,
+        code,
+      });
+      if (!outcome.successId) {
+        setSubmitError(
+          outcome.uncertain
+            ? t('modal.errors.server')
+            : messageForStatus(response.status, code),
+        );
+        allowCaptchalessRetryRef.current = outcome.allowCaptchalessRetry;
+        captchalessFingerprintRef.current = outcome.allowCaptchalessRetry
+          ? fingerprint
+          : '';
+        setAllowCaptchalessRetry(outcome.allowCaptchalessRetry);
         resetCaptcha();
         return;
       }
 
       allowCaptchalessRetryRef.current = false;
+      captchalessFingerprintRef.current = '';
       setAllowCaptchalessRetry(false);
       idempotencyKeyRef.current = createReviewIdempotencyKey();
       payloadFingerprintRef.current = '';
@@ -235,16 +299,14 @@ const Reviews = ({
           return;
         }
         closeTimerRef.current = null;
+        finishSuccessfulSession();
         setIsModalOpen(false);
-        setIsSubmitted(false);
-        setFormData({ name: '', text: '' });
-        setSubmitError(null);
-        resetCaptcha();
       }, 3000);
     } catch (error) {
       console.error('Submit error', error);
       setSubmitError(t('modal.errors.network'));
       allowCaptchalessRetryRef.current = true;
+      captchalessFingerprintRef.current = fingerprint;
       setAllowCaptchalessRetry(true);
       resetCaptcha();
     } finally {
@@ -482,9 +544,11 @@ const Reviews = ({
                         placeholder={t('modal.namePlaceholder')}
                         value={formData.name}
                         disabled={isSending}
-                        onChange={(e) =>
-                          setFormData({ ...formData, name: e.target.value })
-                        }
+                        onChange={(e) => {
+                          const name = e.target.value;
+                          setFormData({ ...formData, name });
+                          syncCaptchalessRetry(name, formData.text);
+                        }}
                         className="w-full px-5 py-4 rounded-2xl bg-white/70 border border-brand-line focus:border-brand-bronze outline-none text-[13px]"
                       />
                     </div>
@@ -499,9 +563,11 @@ const Reviews = ({
                         rows={4}
                         value={formData.text}
                         disabled={isSending}
-                        onChange={(e) =>
-                          setFormData({ ...formData, text: e.target.value })
-                        }
+                        onChange={(e) => {
+                          const text = e.target.value;
+                          setFormData({ ...formData, text });
+                          syncCaptchalessRetry(formData.name, text);
+                        }}
                         className="w-full px-5 py-4 rounded-2xl bg-white/70 border border-brand-line focus:border-brand-bronze outline-none text-[13px] resize-none"
                       />
                     </div>
@@ -511,18 +577,31 @@ const Reviews = ({
                         siteKey={TURNSTILE_SITE_KEY}
                         onSuccess={(token) => {
                           setCaptchaToken(token);
-                          setSubmitError((current) =>
-                            keepSubmitErrorAfterCaptchaRefresh(
-                              current,
+                          setCaptchaError(
+                            nextCaptchaErrorAfterTurnstileEvent(
+                              'success',
                               t('modal.errors.captcha'),
                             ),
                           );
                         }}
                         onError={() => {
                           setCaptchaToken(null);
-                          setSubmitError(t('modal.errors.captcha'));
+                          setCaptchaError(
+                            nextCaptchaErrorAfterTurnstileEvent(
+                              'error',
+                              t('modal.errors.captcha'),
+                            ),
+                          );
                         }}
-                        onExpire={() => setCaptchaToken(null)}
+                        onExpire={() => {
+                          setCaptchaToken(null);
+                          setCaptchaError(
+                            nextCaptchaErrorAfterTurnstileEvent(
+                              'expire',
+                              t('modal.errors.captcha'),
+                            ),
+                          );
+                        }}
                         options={{
                           theme: 'light',
                           retry: 'auto',
@@ -533,9 +612,19 @@ const Reviews = ({
                     {submitError && (
                       <p
                         role="alert"
+                        data-error="submit"
                         className="text-center text-sm text-red-600 bg-red-50/80 rounded-xl px-3 py-2"
                       >
                         {submitError}
+                      </p>
+                    )}
+                    {captchaError && (
+                      <p
+                        role="alert"
+                        data-error="captcha"
+                        className="text-center text-sm text-red-600 bg-red-50/80 rounded-xl px-3 py-2"
+                      >
+                        {captchaError}
                       </p>
                     )}
                     <button

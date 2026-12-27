@@ -44,8 +44,25 @@ export function keepSubmitErrorAfterCaptchaRefresh(
   return currentError;
 }
 
+export function nextCaptchaErrorAfterTurnstileEvent(
+  event: 'success' | 'error' | 'expire',
+  captchaErrorMessage: string,
+): string | null {
+  if (event === 'error') return captchaErrorMessage;
+  return null;
+}
+
 export function canCloseReviewModal(isSending: boolean): boolean {
   return !isSending;
+}
+
+export function reviewModalCloseAction(input: {
+  isSending: boolean;
+  isSubmitted: boolean;
+}): 'block' | 'reset-success' | 'keep-draft' {
+  if (!canCloseReviewModal(input.isSending)) return 'block';
+  if (input.isSubmitted) return 'reset-success';
+  return 'keep-draft';
 }
 
 export function shouldApplyReviewCloseTimer(
@@ -62,11 +79,67 @@ export function canSubmitReview(input: {
   return Boolean(input.captchaToken) || input.allowCaptchalessRetry;
 }
 
+export function captchalessRetryAllowed(input: {
+  allowCaptchalessRetry: boolean;
+  retryFingerprint: string;
+  currentFingerprint: string;
+}): boolean {
+  return (
+    input.allowCaptchalessRetry &&
+    input.retryFingerprint.length > 0 &&
+    input.retryFingerprint === input.currentFingerprint
+  );
+}
+
 export function shouldAllowCaptchalessRetry(input: {
   status: number | null;
   code?: string;
+  confirmed?: boolean;
 }): boolean {
   if (input.status === null) return true;
+  if (
+    input.status >= 200 &&
+    input.status < 300 &&
+    input.confirmed !== true
+  ) {
+    return true;
+  }
   if (input.status === 500 || input.status === 503) return true;
   return input.status === 409 && input.code === 'REVIEW_IN_PROGRESS';
+}
+
+export function reviewSubmitOutcome(input: {
+  status: number | null;
+  body: unknown;
+  code?: string;
+}): {
+  successId: string | null;
+  uncertain: boolean;
+  allowCaptchalessRetry: boolean;
+} {
+  if (input.status === null) {
+    return { successId: null, uncertain: true, allowCaptchalessRetry: true };
+  }
+
+  const successId = readReviewSuccess(input.body);
+  if (input.status >= 200 && input.status < 300 && successId) {
+    return {
+      successId,
+      uncertain: false,
+      allowCaptchalessRetry: false,
+    };
+  }
+
+  if (input.status >= 200 && input.status < 300) {
+    return { successId: null, uncertain: true, allowCaptchalessRetry: true };
+  }
+
+  return {
+    successId: null,
+    uncertain: false,
+    allowCaptchalessRetry: shouldAllowCaptchalessRetry({
+      status: input.status,
+      code: input.code,
+    }),
+  };
 }

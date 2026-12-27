@@ -259,7 +259,12 @@ async function main() {
   const {
     canCloseReviewModal,
     canSubmitReview,
+    captchalessRetryAllowed,
+    fingerprintReviewPayload,
     keepSubmitErrorAfterCaptchaRefresh,
+    nextCaptchaErrorAfterTurnstileEvent,
+    reviewModalCloseAction,
+    reviewSubmitOutcome,
     shouldAllowCaptchalessRetry,
     shouldApplyReviewCloseTimer,
   } = await import('../src/lib/review-submit-key');
@@ -743,6 +748,189 @@ async function main() {
       canSubmitReview({ captchaToken: null, allowCaptchalessRetry: false }) ===
         false,
       'first submit allowed without captcha',
+    );
+  });
+
+  await run('R1 success close resets the next modal session', async () => {
+    assert(
+      reviewModalCloseAction({ isSending: false, isSubmitted: true }) ===
+        'reset-success',
+      'success close kept the completed session',
+    );
+    assert(
+      reviewModalCloseAction({ isSending: false, isSubmitted: false }) ===
+        'keep-draft',
+      'error close discarded the draft',
+    );
+    assert(
+      reviewModalCloseAction({ isSending: true, isSubmitted: false }) ===
+        'block',
+      'close allowed while sending',
+    );
+    assert(
+      shouldApplyReviewCloseTimer(4, 5) === false,
+      'stale success timer survived a new session',
+    );
+  });
+
+  await run('R2 submit and captcha errors stay independent', async () => {
+    const captchaError = 'Підтвердіть, що ви не робот, і спробуйте ще раз.';
+    const submitError = 'Забагато спроб. Зачекайте хвилину і спробуйте знову.';
+    const storedSubmitError: string | null = submitError;
+    let storedCaptchaError: string | null = null;
+    storedCaptchaError = nextCaptchaErrorAfterTurnstileEvent(
+      'error',
+      captchaError,
+    );
+    assert(
+      storedSubmitError === submitError,
+      'Turnstile onError overwrote the 429 submit error',
+    );
+    storedCaptchaError = nextCaptchaErrorAfterTurnstileEvent(
+      'success',
+      captchaError,
+    );
+    assert(
+      storedSubmitError === submitError && storedCaptchaError === null,
+      'Turnstile onSuccess cleared the 429 submit error',
+    );
+    assert(
+      keepSubmitErrorAfterCaptchaRefresh(submitError, captchaError) ===
+        submitError,
+      '429 helper lost the submit error',
+    );
+  });
+
+  await run('R2 2xx without confirmation stays uncertain', async () => {
+    const broken = reviewSubmitOutcome({ status: 201, body: null });
+    assert(broken.successId === null, 'broken 201 reported success');
+    assert(broken.uncertain === true, 'broken 201 was treated as confirmed');
+    assert(
+      broken.allowCaptchalessRetry === true,
+      'broken 201 blocked captchaless retry',
+    );
+    const confirmed = reviewSubmitOutcome({
+      status: 201,
+      body: { success: true, id: '64b0f2c8a1d24e7b9c123456' },
+    });
+    assert(confirmed.successId === '64b0f2c8a1d24e7b9c123456', 'valid 201 lost');
+    assert(confirmed.uncertain === false, 'valid 201 marked uncertain');
+    const original = fingerprintReviewPayload({
+      name: 'Olena Review',
+      text: 'Дуже сподобалась процедура',
+    });
+    const changed = fingerprintReviewPayload({
+      name: 'Olena Review',
+      text: 'Інший текст після невизначеної відповіді',
+    });
+    assert(
+      captchalessRetryAllowed({
+        allowCaptchalessRetry: true,
+        retryFingerprint: original,
+        currentFingerprint: original,
+      }) === true,
+      'original fingerprint lost captchaless retry',
+    );
+    assert(
+      captchalessRetryAllowed({
+        allowCaptchalessRetry: true,
+        retryFingerprint: original,
+        currentFingerprint: changed,
+      }) === false,
+      'changed fingerprint kept captchaless retry',
+    );
+  });
+
+  await run('R3 missing idempotency record requires proven payload hash', async () => {
+    const body = reviewBody({ text: 'Відгук для відновлення hash' });
+    const first = await readJson(
+      await reviewsPOST(reviewRequest('10.6.2.51', body)),
+    );
+    assert(first.id, 'hash restore precondition');
+    await mongoose.connection
+      .collection(ReviewIdempotency.collection.name)
+      .deleteOne({ _id: body.idempotencyKey } as never);
+    const conflict = await reviewsPOST(
+      reviewRequest('10.6.2.52', {
+        name: body.name,
+        text: 'Інший текст без службового запису',
+        idempotencyKey: body.idempotencyKey,
+      }),
+    );
+    const conflictBody = await readJson(conflict);
+    assert(conflict.status === 409, `missing record conflict ${conflict.status}`);
+    assert(!conflictBody.id, 'missing record conflict leaked reviewId');
+    assert(
+      (await Review.countDocuments({ idempotencyKey: body.idempotencyKey })) === 1,
+      'missing record conflict created a review',
+    );
+
+    await mongoose.connection
+      .collection(ReviewIdempotency.collection.name)
+      .deleteOne({ _id: body.idempotencyKey } as never);
+    const replay = await reviewsPOST(
+      reviewRequest('10.6.2.53', {
+        name: body.name,
+        text: body.text,
+        idempotencyKey: body.idempotencyKey,
+      }),
+    );
+    const replayBody = await readJson(replay);
+    assert(
+      replay.status === 200 && replayBody.id === first.id,
+      'restored hash replay failed',
+    );
+    assert(replayBody.replayed === true, 'restored hash replay flag');
+  });
+
+  await run('R3 captchaless and invalid captcha keep the pending claim', async () => {
+    const body = reviewBody({ text: 'Takeover не повинен знімати claim' });
+    const staleKey = body.idempotencyKey;
+    if (!staleKey) throw new Error('claim protection key');
+    const originalClaimId = randomUUID();
+    await mongoose.connection.collection(ReviewIdempotency.collection.name).insertOne({
+      _id: staleKey,
+      payloadHash: (await import('../src/lib/review-idempotency')).hashReviewPayload({
+        name: body.name || '',
+        text: body.text || '',
+      }),
+      claimId: originalClaimId,
+      status: 'pending',
+      reviewId: null,
+      createdAt: new Date(Date.now() - STALE_PENDING_MS - 50),
+      updatedAt: new Date(Date.now() - STALE_PENDING_MS - 50),
+    } as never);
+
+    const captchaless = await reviewsPOST(
+      reviewRequest('10.6.2.54', {
+        name: body.name,
+        text: body.text,
+        idempotencyKey: staleKey,
+      }),
+    );
+    assert(captchaless.status === 403, `captchaless stale ${captchaless.status}`);
+    const afterCaptchaless = await mongoose.connection
+      .collection(ReviewIdempotency.collection.name)
+      .findOne({ _id: staleKey } as never);
+    assert(
+      afterCaptchaless?.claimId === originalClaimId,
+      'captchaless request removed the pending claim',
+    );
+
+    turnstileMode = 'fail';
+    const invalid = await reviewsPOST(reviewRequest('10.6.2.55', body));
+    turnstileMode = 'ok';
+    assert(invalid.status === 403, `invalid takeover captcha ${invalid.status}`);
+    const afterInvalid = await mongoose.connection
+      .collection(ReviewIdempotency.collection.name)
+      .findOne({ _id: staleKey } as never);
+    assert(
+      afterInvalid?.claimId === originalClaimId,
+      'invalid captcha takeover removed the pending claim',
+    );
+    assert(
+      (await Review.countDocuments({ idempotencyKey: staleKey })) === 0,
+      'claim protection created a review',
     );
   });
 

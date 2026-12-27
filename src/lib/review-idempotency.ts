@@ -50,48 +50,92 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function provenReviewPayloadMatch(
+  storedHash: string | undefined,
+  expectedHash: string,
+): boolean {
+  return Boolean(storedHash) && storedHash === expectedHash;
+}
+
 export async function findCompletedReviewByKey(key: string) {
   const record = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
     mongoose.connection
       .collection<ReviewIdempotencyRecord>(ReviewIdempotency.collection.name)
       .findOne({ _id: key }, { signal, maxTimeMS: LEAD_READ_BUDGET_MS }),
   );
-  if (record?.reviewId && record.status === 'completed') {
+  if (
+    record?.reviewId &&
+    record.status === 'completed' &&
+    typeof record.payloadHash === 'string' &&
+    record.payloadHash
+  ) {
     return record;
   }
 
   const review = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
     mongoose.connection.collection(Review.collection.name).findOne(
       { idempotencyKey: key },
-      { signal, maxTimeMS: LEAD_READ_BUDGET_MS, projection: { _id: 1 } },
+      {
+        signal,
+        maxTimeMS: LEAD_READ_BUDGET_MS,
+        projection: { _id: 1, name: 1, text: 1 },
+      },
     ),
   );
   if (!review) return record;
 
-  await ReviewIdempotency.updateOne(
-    {
+  const existingHash =
+    typeof record?.payloadHash === 'string' && record.payloadHash
+      ? record.payloadHash
+      : '';
+  const restoredHash =
+    !existingHash &&
+    typeof review.name === 'string' &&
+    typeof review.text === 'string'
+      ? hashReviewPayload({ name: review.name, text: review.text })
+      : '';
+  const payloadHash = existingHash || restoredHash;
+
+  if (!payloadHash) {
+    return {
       _id: key,
-      status: { $ne: 'completed' },
-    },
+      reviewId: review._id,
+      status: 'completed' as const,
+      payloadHash: '',
+    };
+  }
+
+  await ReviewIdempotency.updateOne(
+    { _id: key },
     {
       $set: {
         reviewId: review._id,
         status: 'completed',
+        payloadHash,
+      },
+      $setOnInsert: {
+        claimId: randomUUID(),
       },
     },
+    { upsert: true },
   );
   const completed = await withMongoAbort(LEAD_READ_BUDGET_MS, (signal) =>
     mongoose.connection
       .collection<ReviewIdempotencyRecord>(ReviewIdempotency.collection.name)
       .findOne({ _id: key }, { signal, maxTimeMS: LEAD_READ_BUDGET_MS }),
   );
-  if (completed?.status === 'completed' && completed.reviewId) {
+  if (
+    completed?.status === 'completed' &&
+    completed.reviewId &&
+    completed.payloadHash
+  ) {
     return completed;
   }
   return {
-    ...(record || { _id: key, payloadHash: '' }),
+    _id: key,
     reviewId: review._id,
     status: 'completed' as const,
+    payloadHash,
   };
 }
 

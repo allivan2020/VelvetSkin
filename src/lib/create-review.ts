@@ -23,6 +23,7 @@ import {
   isValidReviewIdempotencyKey,
   LostReviewOwnershipError,
   releasePendingReviewClaim,
+  provenReviewPayloadMatch,
   takeOverStaleReviewClaim,
   waitForCompletedReview,
 } from '@/lib/review-idempotency';
@@ -96,12 +97,15 @@ async function settleExistingKey(
   const existing = await findCompletedReviewByKey(key);
   if (!existing) return null;
 
-  if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+  if (existing.reviewId && existing.status === 'completed') {
+    if (provenReviewPayloadMatch(existing.payloadHash, payloadHash)) {
+      return replayResponse(existing.reviewId);
+    }
     return conflictResponse();
   }
 
-  if (existing.reviewId && existing.status === 'completed') {
-    return replayResponse(existing.reviewId);
+  if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+    return conflictResponse();
   }
 
   if (!wait || isPendingReviewClaimStale(existing) || waitState?.waited) {
@@ -110,11 +114,14 @@ async function settleExistingKey(
 
   if (waitState) waitState.waited = true;
   const waited = await waitForCompletedReview(key);
-  if (waited?.payloadHash && waited.payloadHash !== payloadHash) {
+  if (waited?.reviewId && waited.status === 'completed') {
+    if (provenReviewPayloadMatch(waited.payloadHash, payloadHash)) {
+      return replayResponse(waited.reviewId);
+    }
     return conflictResponse();
   }
-  if (waited?.reviewId && waited.status === 'completed') {
-    return replayResponse(waited.reviewId);
+  if (waited?.payloadHash && waited.payloadHash !== payloadHash) {
+    return conflictResponse();
   }
 
   return null;
@@ -129,7 +136,7 @@ function replayCompletedResult(
   payloadHash: string,
 ) {
   if (!recovered?.reviewId || recovered.status !== 'completed') return null;
-  if (recovered.payloadHash !== payloadHash) {
+  if (!provenReviewPayloadMatch(recovered.payloadHash, payloadHash)) {
     return conflictResponse();
   }
   return replayResponse(recovered.reviewId);
@@ -179,6 +186,27 @@ export async function createPublicReview(req: Request) {
   );
   if (settled) return settled;
 
+  // A request without a proven completed replay may only proceed with captcha.
+  // It must not create, take over, or delete a pending claim.
+  if (!captcha) {
+    return errorResponse('Капча відсутня', 403);
+  }
+
+  let captchaResult: Awaited<ReturnType<typeof verifyTurnstile>>;
+  try {
+    captchaResult = await verifyTurnstile(captcha);
+  } catch (error) {
+    console.error(
+      'Turnstile verification threw:',
+      error instanceof Error ? error.name : 'error',
+    );
+    captchaResult = { ok: false, error: 'Капча недоступна' };
+  }
+
+  if (!captchaResult.ok) {
+    return errorResponse(captchaResult.error, 403);
+  }
+
   let claimId: string | null = null;
   const claim = await claimReviewIdempotencyKey(idempotencyKey, payloadHash);
   if (claim.claimed && claim.claimId) {
@@ -196,24 +224,6 @@ export async function createPublicReview(req: Request) {
       return inProgressResponse();
     }
     claimId = taken.claimId;
-  }
-
-  let captchaResult: Awaited<ReturnType<typeof verifyTurnstile>>;
-  try {
-    captchaResult = await verifyTurnstile(captcha);
-  } catch (error) {
-    console.error(
-      'Turnstile verification threw:',
-      error instanceof Error ? error.name : 'error',
-    );
-    captchaResult = { ok: false, error: 'Капча недоступна' };
-  }
-
-  if (!captchaResult.ok) {
-    if (claimId) {
-      await releasePendingReviewClaim(idempotencyKey, claimId);
-    }
-    return errorResponse(captchaResult.error, 403);
   }
 
   const session = await mongoose.startSession();
