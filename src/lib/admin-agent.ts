@@ -19,6 +19,10 @@ import {
   listUpcomingBusyBlocks,
 } from '@/lib/busy-calendar';
 import { getGroqModel } from '@/lib/groq-model';
+import {
+  isMongoUnavailableError,
+  MONGO_UNAVAILABLE_MESSAGE,
+} from '@/lib/mongo-unavailable';
 
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY,
@@ -76,9 +80,19 @@ type LeanClient = {
   generalNotes?: string;
 };
 
+const CLIENT_LOOKUP_PROJECTION = { name: 1, phone: 1 } as const;
+const CLIENT_MATCH_LIMIT = 2;
+const CLIENT_QUERY_MAX = 100;
+const SNAPSHOT_CLIENT_LIMIT = 40;
+
+export type ClientResolution =
+  | { status: 'found'; client: LeanClient }
+  | { status: 'not_found' }
+  | { status: 'ambiguous' }
+  | { status: 'unavailable' };
+
 async function buildCrmSnapshot(): Promise<{
   text: string;
-  clients: LeanClient[];
 }> {
   await connectToDatabase();
 
@@ -100,10 +114,9 @@ async function buildCrmSnapshot(): Promise<{
       )
       .lean(),
     Client.find({})
-      .select(
-        'name phone nextAppointment nextAppointmentTime nextAppointmentService generalNotes',
-      )
-      .limit(80)
+      .sort({ updatedAt: -1 })
+      .select('name phone nextAppointment nextAppointmentTime nextAppointmentService')
+      .limit(SNAPSHOT_CLIENT_LIMIT)
       .lean(),
     Review.find({ isApproved: false })
       .sort({ createdAt: -1 })
@@ -165,7 +178,7 @@ async function buildCrmSnapshot(): Promise<{
     '=== Клієнти (для запису — id; телефон маскований) ===',
   );
 
-  for (const c of allClients.slice(0, 40)) {
+  for (const c of allClients) {
     lines.push(
       `- id=${String(c._id)} | ${sanitizeUntrustedText(c.name, 80)} | ${maskPhone(c.phone || '')}${
         c.nextAppointment
@@ -206,7 +219,7 @@ async function buildCrmSnapshot(): Promise<{
   }
   if (pendingReviews.length === 0) lines.push('(немає)');
 
-  return { text: lines.join('\n'), clients: allClients as LeanClient[] };
+  return { text: lines.join('\n') };
 }
 
 function fallbackReply(message: string, snapshot: string): string {
@@ -233,27 +246,187 @@ function normalizePhone(value: string): string {
   return value.replace(/\D/g, '');
 }
 
-function findClient(
-  clients: LeanClient[],
-  query: string,
-): LeanClient | null {
-  const q = query.trim().toLowerCase();
-  if (!q) return null;
-  const digits = normalizePhone(query);
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  if (digits.length >= 6) {
-    const byPhone = clients.find((c) =>
-      normalizePhone(c.phone || '').includes(digits),
-    );
-    if (byPhone) return byPhone;
+function isTelegramContact(value: string): boolean {
+  return value.trim().startsWith('@');
+}
+
+function isTelegramQuery(value: string): boolean {
+  return value.trim().startsWith('@');
+}
+
+function normalizeTelegram(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+/** Phone queries may contain digits and common phone punctuation only. */
+function isPhoneQuery(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('@')) return false;
+  if (!/^\+?[\d\s\-().]+$/.test(trimmed)) return false;
+  return normalizePhone(trimmed).length >= 6;
+}
+
+function resolutionFromMatches(matches: LeanClient[]): ClientResolution {
+  if (matches.length === 1) {
+    return { status: 'found', client: matches[0] };
+  }
+  if (matches.length > 1) {
+    return { status: 'ambiguous' };
+  }
+  return { status: 'not_found' };
+}
+
+async function collectPhoneMatches(
+  digits: string,
+  mode: 'exact' | 'fragment',
+): Promise<LeanClient[]> {
+  const matches: LeanClient[] = [];
+  const cursor = Client.find({})
+    .select(CLIENT_LOOKUP_PROJECTION)
+    .lean()
+    .cursor();
+
+  try {
+    for await (const doc of cursor) {
+      const stored = String(doc.phone || '');
+      if (isTelegramContact(stored)) continue;
+      const phoneDigits = normalizePhone(stored);
+      const hit =
+        mode === 'exact'
+          ? phoneDigits === digits
+          : phoneDigits.includes(digits);
+      if (!hit) continue;
+      matches.push({
+        _id: doc._id,
+        name: String(doc.name || ''),
+        phone: String(doc.phone || ''),
+      });
+      if (matches.length >= CLIENT_MATCH_LIMIT) break;
+    }
+  } finally {
+    await cursor.close();
   }
 
-  const exact = clients.find((c) => c.name.toLowerCase() === q);
-  if (exact) return exact;
+  return matches;
+}
 
-  const partial = clients.filter((c) => c.name.toLowerCase().includes(q));
-  if (partial.length === 1) return partial[0];
-  return null;
+async function findNameMatches(
+  query: string,
+  mode: 'exact' | 'partial',
+): Promise<LeanClient[]> {
+  const filter =
+    mode === 'exact'
+      ? { name: query }
+      : { name: { $regex: escapeRegex(query), $options: 'i' } };
+
+  const cursor = Client.find(filter)
+    .collation({ locale: 'uk', strength: 2 })
+    .select(CLIENT_LOOKUP_PROJECTION)
+    .limit(CLIENT_MATCH_LIMIT)
+    .lean()
+    .cursor();
+
+  const matches: LeanClient[] = [];
+  try {
+    for await (const doc of cursor) {
+      matches.push({
+        _id: doc._id,
+        name: String(doc.name || ''),
+        phone: String(doc.phone || ''),
+      });
+    }
+  } finally {
+    await cursor.close();
+  }
+  return matches;
+}
+
+async function findTelegramMatches(query: string): Promise<LeanClient[]> {
+  const wanted = normalizeTelegram(query);
+  const matches: LeanClient[] = [];
+  const cursor = Client.find({})
+    .select(CLIENT_LOOKUP_PROJECTION)
+    .lean()
+    .cursor();
+
+  try {
+    for await (const doc of cursor) {
+      const stored = String(doc.phone || '');
+      if (!isTelegramContact(stored)) continue;
+      if (normalizeTelegram(stored) !== wanted) continue;
+      matches.push({
+        _id: doc._id,
+        name: String(doc.name || ''),
+        phone: stored,
+      });
+      if (matches.length >= CLIENT_MATCH_LIMIT) break;
+    }
+  } finally {
+    await cursor.close();
+  }
+
+  return matches;
+}
+
+/**
+ * Resolve a CRM client for calendar proposals against the whole collection.
+ * Document order is never used as a tie-breaker.
+ */
+export async function resolveCrmClient(
+  query: string,
+): Promise<ClientResolution> {
+  const trimmed = query.trim().slice(0, CLIENT_QUERY_MAX);
+  if (!trimmed) return { status: 'not_found' };
+
+  try {
+    await connectToDatabase();
+
+    if (isTelegramQuery(trimmed)) {
+      return resolutionFromMatches(await findTelegramMatches(trimmed));
+    }
+
+    if (isPhoneQuery(trimmed)) {
+      const digits = normalizePhone(trimmed);
+      const exactPhone = resolutionFromMatches(
+        await collectPhoneMatches(digits, 'exact'),
+      );
+      if (exactPhone.status !== 'not_found') return exactPhone;
+
+      const fragmentPhone = resolutionFromMatches(
+        await collectPhoneMatches(digits, 'fragment'),
+      );
+      if (fragmentPhone.status !== 'not_found') return fragmentPhone;
+    }
+
+    const exactName = resolutionFromMatches(
+      await findNameMatches(trimmed, 'exact'),
+    );
+    if (exactName.status !== 'not_found') return exactName;
+
+    return resolutionFromMatches(await findNameMatches(trimmed, 'partial'));
+  } catch (error) {
+    if (isMongoUnavailableError(error)) {
+      return { status: 'unavailable' };
+    }
+    throw error;
+  }
+}
+
+function clientResolutionError(
+  query: string,
+  resolution: Exclude<ClientResolution, { status: 'found' }>,
+): string {
+  if (resolution.status === 'unavailable') {
+    return MONGO_UNAVAILABLE_MESSAGE;
+  }
+  if (resolution.status === 'ambiguous') {
+    return `Знайдено кілька клієнтів за запитом «${query}». Уточніть повний номер телефону.`;
+  }
+  return `Клієнта «${query}» не знайдено в CRM. Спочатку додайте через Прийняти заявку або картку клієнта.`;
 }
 
 async function findOverlap(
@@ -401,7 +574,6 @@ async function handleNotifyMaster(argsJson: string): Promise<AgentResult> {
 async function proposalFromToolCall(
   name: string,
   argsJson: string,
-  clients: LeanClient[],
 ): Promise<{ proposal?: ProposedAction; error?: string }> {
   let args: Record<string, string> = {};
   try {
@@ -410,12 +582,12 @@ async function proposalFromToolCall(
     return { error: 'Невірні аргументи інструменту' };
   }
 
-  const client = findClient(clients, args.client_query || '');
-  if (!client) {
-    return {
-      error: `Клієнта «${args.client_query || ''}» не знайдено в CRM. Спочатку додайте через Прийняти заявку або картку клієнта.`,
-    };
+  const query = args.client_query || '';
+  const resolution = await resolveCrmClient(query);
+  if (resolution.status !== 'found') {
+    return { error: clientResolutionError(query, resolution) };
   }
+  const client = resolution.client;
 
   if (name === 'propose_clear_appointment') {
     return {
@@ -457,63 +629,78 @@ async function proposalFromToolCall(
 export async function confirmAgentAction(
   action: ProposedAction,
 ): Promise<AgentResult> {
-  await connectToDatabase();
+  try {
+    await connectToDatabase();
 
-  if (action.type === 'clear_appointment') {
+    if (action.type === 'clear_appointment') {
+      const updated = await Client.findByIdAndUpdate(
+        action.clientId,
+        {
+          nextAppointment: '',
+          nextAppointmentTime: '',
+          nextAppointmentService: '',
+        },
+        { new: true },
+      );
+      if (!updated) {
+        return { reply: 'Клієнта не знайдено — нічого не змінено.' };
+      }
+      return {
+        reply: `Скасовано запис для ${updated.name}. Календар (ICS) оновиться при наступній синхронізації.`,
+      };
+    }
+
+    const overlap = await findOverlap(
+      action.date,
+      action.time,
+      action.clientId,
+    );
+    if (overlap) {
+      return {
+        reply: `Не збережено: перетин зі слотом ${overlap}.`,
+      };
+    }
+
     const updated = await Client.findByIdAndUpdate(
       action.clientId,
       {
-        nextAppointment: '',
-        nextAppointmentTime: '',
-        nextAppointmentService: '',
+        nextAppointment: action.date,
+        nextAppointmentTime: action.time,
+        ...(action.service !== undefined && {
+          nextAppointmentService: action.service,
+        }),
       },
       { new: true },
     );
+
     if (!updated) {
       return { reply: 'Клієнта не знайдено — нічого не змінено.' };
     }
+
     return {
-      reply: `Скасовано запис для ${updated.name}. Календар (ICS) оновиться при наступній синхронізації.`,
+      reply: `Збережено: ${updated.name} — ${formatSlotUk(action.date, action.time)}. Запис зʼявиться в CRM і в ICS-підписці.`,
     };
+  } catch (error) {
+    if (isMongoUnavailableError(error)) {
+      return { reply: MONGO_UNAVAILABLE_MESSAGE };
+    }
+    throw error;
   }
-
-  const overlap = await findOverlap(
-    action.date,
-    action.time,
-    action.clientId,
-  );
-  if (overlap) {
-    return {
-      reply: `Не збережено: перетин зі слотом ${overlap}.`,
-    };
-  }
-
-  const updated = await Client.findByIdAndUpdate(
-    action.clientId,
-    {
-      nextAppointment: action.date,
-      nextAppointmentTime: action.time,
-      ...(action.service !== undefined && {
-        nextAppointmentService: action.service,
-      }),
-    },
-    { new: true },
-  );
-
-  if (!updated) {
-    return { reply: 'Клієнта не знайдено — нічого не змінено.' };
-  }
-
-  return {
-    reply: `Збережено: ${updated.name} — ${formatSlotUk(action.date, action.time)}. Запис зʼявиться в CRM і в ICS-підписці.`,
-  };
 }
 
 export async function runAdminAgent(
   message: string,
   history: AgentHistoryItem[] = [],
 ): Promise<AgentResult> {
-  const { text: snapshot, clients } = await buildCrmSnapshot();
+  let snapshot = '';
+  try {
+    ({ text: snapshot } = await buildCrmSnapshot());
+  } catch (error) {
+    if (isMongoUnavailableError(error)) {
+      return { reply: MONGO_UNAVAILABLE_MESSAGE };
+    }
+    throw error;
+  }
 
   if (!process.env.GROQ_API_KEY) {
     return { reply: fallbackReply(message, snapshot) };
@@ -540,7 +727,7 @@ export async function runAdminAgent(
 Майстру в Telegram салону: для нагадувань і підказок одразу викликай notify_master_telegram — БЕЗ підтвердження. Не включай зовнішні URL у текст.
 Опирайся на «Нотатки з iPhone» і вільні орієнтири: якщо адмін написав у календарі обмеження/підказки — врахуй їх у пропозиціях.
 Запис у календар CRM: propose_set_appointment / propose_clear_appointment — збереження ЛИШЕ після кнопки «Підтвердити».
-Не вигадуй клієнтів — лише з CRM-контексту.
+Не вигадуй клієнтів. Пошук клієнта для дії йде по всій CRM. Якщо збігів кілька — попроси повний номер телефону і не пропонуй запис.
 Можеш відповідати текстом без інструментів, якщо питання інформаційне.
 
 CRM-контекст:
@@ -567,7 +754,7 @@ ${snapshot}`,
         return handleNotifyMaster(fnArgs);
       }
 
-      const built = await proposalFromToolCall(fnName, fnArgs, clients);
+      const built = await proposalFromToolCall(fnName, fnArgs);
 
       if (built.error) {
         return { reply: built.error };
@@ -597,6 +784,9 @@ ${snapshot}`,
 
     return { reply };
   } catch (e) {
+    if (isMongoUnavailableError(e)) {
+      return { reply: MONGO_UNAVAILABLE_MESSAGE };
+    }
     console.error('Admin agent error:', e);
     return { reply: fallbackReply(message, snapshot) };
   }
