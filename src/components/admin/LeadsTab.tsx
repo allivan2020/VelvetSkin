@@ -11,6 +11,8 @@ import {
   leadDeleteOutcomeFromNetwork,
   leadDeleteOutcomeFromStatus,
   parseLeadCreatedAt,
+  reconcileUnknownDeleteCheck,
+  restoreLeadAtIndex,
 } from '@/lib/leads-list-state';
 
 type NotifyStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
@@ -127,6 +129,11 @@ export default function LeadsTab() {
   const requestSeqRef = useRef(0);
   const loadMoreLockRef = useRef(false);
   const removedIdsRef = useRef(new Set<string>());
+  const deleteCheckSeqRef = useRef(new Map<string, number>());
+  const [pendingDeleteChecks, setPendingDeleteChecks] = useState<
+    { lead: Lead; index: number }[]
+  >([]);
+  const [checkingDeleteId, setCheckingDeleteId] = useState<string | null>(null);
 
   const [actionModal, setActionModal] = useState<{
     isOpen: boolean;
@@ -259,6 +266,13 @@ export default function LeadsTab() {
     }
 
     removedIdsRef.current.add(lead._id);
+    deleteCheckSeqRef.current.set(
+      lead._id,
+      (deleteCheckSeqRef.current.get(lead._id) || 0) + 1,
+    );
+    setPendingDeleteChecks((prev) =>
+      prev.filter((item) => item.lead._id !== lead._id),
+    );
     setLeads((prev) => prev.filter((l) => l._id !== lead._id));
     setActionModal({ isOpen: false, type: null, lead: null });
 
@@ -372,6 +386,56 @@ export default function LeadsTab() {
     }
   };
 
+  const syncUnknownDelete = useCallback(
+    async (lead: Lead, index: number) => {
+      const seq = (deleteCheckSeqRef.current.get(lead._id) || 0) + 1;
+      deleteCheckSeqRef.current.set(lead._id, seq);
+      setPendingDeleteChecks((prev) => {
+        const without = prev.filter((item) => item.lead._id !== lead._id);
+        return [...without, { lead, index }];
+      });
+      setCheckingDeleteId(lead._id);
+      try {
+        const res = await fetch(`/api/admin/leads?id=${lead._id}`);
+        if (deleteCheckSeqRef.current.get(lead._id) !== seq) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          lead?: Lead;
+          open?: boolean;
+        };
+        if (deleteCheckSeqRef.current.get(lead._id) !== seq) return;
+        const result = reconcileUnknownDeleteCheck({
+          status: res.status,
+          open: data.open,
+        });
+        if (result === 'restore' && data.lead) {
+          removedIdsRef.current.delete(lead._id);
+          setLeads((prev) => restoreLeadAtIndex(prev, data.lead as Lead, index));
+          setPendingDeleteChecks((prev) =>
+            prev.filter((item) => item.lead._id !== lead._id),
+          );
+          return;
+        }
+        if (result === 'removed') {
+          setPendingDeleteChecks((prev) =>
+            prev.filter((item) => item.lead._id !== lead._id),
+          );
+          return;
+        }
+        toast.error('Не вдалося перевірити стан заявки');
+      } catch {
+        if (deleteCheckSeqRef.current.get(lead._id) !== seq) return;
+        toast.error('Не вдалося перевірити стан заявки');
+      } finally {
+        if (deleteCheckSeqRef.current.get(lead._id) === seq) {
+          setCheckingDeleteId((current) =>
+            current === lead._id ? null : current,
+          );
+        }
+      }
+    },
+    [],
+  );
+
   const handleDelete = async () => {
     const lead = actionModal.lead;
     if (!lead) return;
@@ -386,6 +450,13 @@ export default function LeadsTab() {
       });
       const outcome = leadDeleteOutcomeFromStatus(res.status);
       if (outcome === 'removed') {
+        deleteCheckSeqRef.current.set(
+          lead._id,
+          (deleteCheckSeqRef.current.get(lead._id) || 0) + 1,
+        );
+        setPendingDeleteChecks((prev) =>
+          prev.filter((item) => item.lead._id !== lead._id),
+        );
         if (res.ok) {
           toast.success('Видалено');
         } else if (res.status === 409) {
@@ -401,6 +472,7 @@ export default function LeadsTab() {
     } catch {
       leadDeleteOutcomeFromNetwork();
       toast.error('Результат видалення невідомий');
+      await syncUnknownDelete(lead, restoreIndex);
     } finally {
       setActionModal({ isOpen: false, type: null, lead: null });
     }
@@ -479,11 +551,31 @@ export default function LeadsTab() {
 
       <h2 className="text-xl font-bold text-gray-800">Нові заявки</h2>
 
-      {leads.length === 0 ? (
+      {pendingDeleteChecks.length > 0 ? (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3">
+          <p className="text-sm font-medium text-amber-900">
+            Результат видалення невідомий. Перевіряємо актуальний стан заявки.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              for (const item of pendingDeleteChecks) {
+                void syncUnknownDelete(item.lead, item.index);
+              }
+            }}
+            disabled={Boolean(checkingDeleteId)}
+            className="mt-2 px-4 py-2 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] disabled:opacity-60"
+          >
+            {checkingDeleteId ? 'Перевірка...' : 'Повторити перевірку'}
+          </button>
+        </div>
+      ) : null}
+
+      {leads.length === 0 && pendingDeleteChecks.length === 0 ? (
         <p className="text-gray-500 italic py-10 text-center">
           Наразі нових заявок немає.
         </p>
-      ) : (
+      ) : leads.length === 0 ? null : (
         <div className="grid md:grid-cols-2 gap-4">
           {leads.map((lead) => {
             const createdAt = parseLeadCreatedAt(lead.createdAt);

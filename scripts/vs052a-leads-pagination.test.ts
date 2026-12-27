@@ -12,9 +12,12 @@ import {
 } from '../src/lib/leads-pagination';
 import {
   applyLeadDeleteOutcome,
+  applyUnknownDeleteSync,
   leadDeleteOutcomeFromNetwork,
   leadDeleteOutcomeFromStatus,
   parseLeadCreatedAt,
+  reconcileUnknownDeleteCheck,
+  restoreLeadAtIndex,
 } from '../src/lib/leads-list-state';
 
 function assert(condition: unknown, message: string) {
@@ -126,6 +129,9 @@ async function main() {
 
   const { GET, PATCH, DELETE } = await import(
     '../src/app/api/admin/leads/route'
+  );
+  const { POST: ACCEPT } = await import(
+    '../src/app/api/admin/leads/accept/route'
   );
   const { default: connectToDatabase } = await import('../src/lib/mongodb');
   await connectToDatabase();
@@ -395,6 +401,10 @@ async function main() {
         'B,C',
       'stale response cannot revive a processed lead',
     );
+    assert(
+      reconcileUnknownDeleteCheck({ networkError: true }) === 'pending',
+      'failed check stays pending',
+    );
   });
 
   await run('F1 real DELETE returns 409 for accepted and 404 for missing', async () => {
@@ -559,6 +569,146 @@ async function main() {
       `?limit=1&cursor=${encodeURIComponent(good)}`,
     );
     assert(stillOk.status === 200, 'original cursor still works');
+  });
+
+  async function readLeadState(id: string) {
+    const res = await GET(
+      new Request(`http://localhost/api/admin/leads?id=${id}`),
+    );
+    const body = (await res.json()) as {
+      lead?: LeadRow & { status?: string };
+      open?: boolean;
+      error?: string;
+    };
+    return { status: res.status, body };
+  }
+
+  await run('R1 GET by id reports open, closed, missing, and hides service fields', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 2);
+    const first = await readPage(GET, '?limit=30');
+    const openLead = first.body.leads[0];
+    const closedLead = first.body.leads[1];
+    const openState = await readLeadState(openLead._id);
+    assert(openState.status === 200, 'open lookup 200');
+    assert(openState.body.open === true, 'open lead flagged');
+    assert(!('notifyLeadText' in (openState.body.lead || {})), 'service field hidden');
+    await col.updateOne(
+      { _id: new mongoose.Types.ObjectId(closedLead._id) },
+      { $set: { status: 'Відмова' } },
+    );
+    const closedState = await readLeadState(closedLead._id);
+    assert(closedState.status === 200, 'closed lookup 200');
+    assert(closedState.body.open === false, 'rejected lead is not open');
+    const missing = await readLeadState('64b0f0f0f0f0f0f0f0f0f0f0');
+    assert(missing.status === 404, 'missing lookup 404');
+  });
+
+  await run('R1 network drop before DELETE restores the still-open lead', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 1);
+    const first = await readPage(GET, '?limit=30');
+    const lead = first.body.leads[0];
+    const crmAfterDrop = applyLeadDeleteOutcome([], lead, 0, 'unknown');
+    assert(crmAfterDrop.length === 0, 'optimistic hide');
+    const state = await readLeadState(lead._id);
+    const result = reconcileUnknownDeleteCheck({
+      status: state.status,
+      open: state.body.open,
+    });
+    assert(result === 'restore', 'still open after failed DELETE');
+    const synced = applyUnknownDeleteSync(crmAfterDrop, lead, 0, result);
+    assert(synced.map((item) => item._id).join(',') === lead._id, 'lead restored');
+    assert(synced.length === 1, 'no duplicate after restore');
+  });
+
+  await run('R1 network drop after successful DELETE keeps the lead gone', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 1);
+    const first = await readPage(GET, '?limit=30');
+    const lead = first.body.leads[0];
+    const deleted = await DELETE(
+      new Request(`http://localhost/api/admin/leads?id=${lead._id}`, {
+        method: 'DELETE',
+      }),
+    );
+    assert(deleted.status === 200, 'delete succeeded');
+    const state = await readLeadState(lead._id);
+    const result = reconcileUnknownDeleteCheck({ status: state.status });
+    assert(result === 'removed', 'deleted lead stays gone');
+    const synced = applyUnknownDeleteSync([], lead, 0, result);
+    assert(synced.length === 0, 'CRM stays empty');
+  });
+
+  await run('R1 unavailable state check stays pending and retry restores after recovery', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 1);
+    const first = await readPage(GET, '?limit=30');
+    const lead = first.body.leads[0];
+    const pending = reconcileUnknownDeleteCheck({ status: 503 });
+    assert(pending === 'pending', '503 check stays pending');
+    const stillHidden = applyUnknownDeleteSync([], lead, 0, pending);
+    assert(stillHidden.length === 0, 'pending check does not restore blindly');
+    const recovered = await readLeadState(lead._id);
+    const result = reconcileUnknownDeleteCheck({
+      status: recovered.status,
+      open: recovered.body.open,
+    });
+    const synced = applyUnknownDeleteSync(stillHidden, lead, 0, result);
+    assert(result === 'restore', 'retry sees open lead');
+    assert(synced.length === 1, 'retry restores lead');
+  });
+
+  await run('R1 accept or delete in another tab does not restore the lead', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 2);
+    const first = await readPage(GET, '?limit=30');
+    const accepted = first.body.leads[0];
+    const deleted = first.body.leads[1];
+    const acceptRes = await ACCEPT(
+      new Request('http://localhost/api/admin/leads/accept', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: accepted._id,
+          date: '2026-12-28',
+          time: '11:00',
+        }),
+      }),
+    );
+    assert(acceptRes.status === 200, `accept ${acceptRes.status}`);
+    const acceptedState = await readLeadState(accepted._id);
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: acceptedState.status,
+        open: acceptedState.body.open,
+      }) === 'removed',
+      'accepted elsewhere stays gone',
+    );
+    const deleteRes = await DELETE(
+      new Request(`http://localhost/api/admin/leads?id=${deleted._id}`, {
+        method: 'DELETE',
+      }),
+    );
+    assert(deleteRes.status === 200, 'deleted elsewhere');
+    const deletedState = await readLeadState(deleted._id);
+    assert(
+      reconcileUnknownDeleteCheck({ status: deletedState.status }) === 'removed',
+      'deleted elsewhere stays gone',
+    );
+  });
+
+  await run('R1 restore keeps third-page position and does not duplicate', () => {
+    const leads = Array.from({ length: 75 }, (_, i) => ({
+      _id: `L${String(i + 1).padStart(2, '0')}`,
+    }));
+    const lead = leads[60];
+    const afterOptimistic = leads.filter((item) => item._id !== lead._id);
+    const restored = restoreLeadAtIndex(afterOptimistic, lead, 60);
+    assert(restored[60]?._id === lead._id, 'third page index kept');
+    assert(restored.length === 75, 'no duplicate on restore');
+    const again = restoreLeadAtIndex(restored, lead, 60);
+    assert(again.length === 75, 'second restore stays unique');
   });
 
   await run('unavailable Mongo returns 503', async () => {

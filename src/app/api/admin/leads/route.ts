@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import mongoose from 'mongoose';
 import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
 import {
   CRM_READ_BUDGET_MS,
@@ -19,6 +20,7 @@ import {
   startLeadsPhase,
   type LeadsCursorKind,
 } from '@/lib/leads-pagination';
+import { isOpenAdminLeadStatus } from '@/lib/leads-list-state';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
 import {
@@ -29,6 +31,27 @@ import {
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
+    const idRaw = searchParams.get('id');
+    if (idRaw) {
+      const idResult = objectIdSchema.safeParse(idRaw);
+      if (!idResult.success) {
+        return errorResponse('ID обов’язковий', 400);
+      }
+      await connectToDatabase();
+      const rows = await findCollectionWithAbort(
+        Lead.collection.name,
+        { _id: new mongoose.Types.ObjectId(idResult.data) },
+        { limit: 1 },
+      );
+      const doc = rows[0] as Record<string, unknown> | undefined;
+      if (!doc) return errorResponse('Заявку не знайдено', 404);
+      const lead = sanitizeLeadForAdmin(serializeLeadForAdmin(doc));
+      return NextResponse.json({
+        lead,
+        open: isOpenAdminLeadStatus(doc.status),
+      });
+    }
+
     const limit = parseLeadsLimit(searchParams.get('limit'));
     if (limit == null) {
       return errorResponse('Невірний ліміт', 400);
