@@ -112,6 +112,8 @@
     "prevAria": "Попередній відгук",
     "nextAria": "Наступний відгук",
     "ctaButton": "Залишити відгук",
+    "readFull": "Читати повністю",
+    "fullReviewAria": "Повний відгук",
     "closeAria": "Закрити",
     "modal": {
       "title": "Ваш відгук",

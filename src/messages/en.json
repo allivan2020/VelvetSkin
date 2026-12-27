@@ -111,6 +111,8 @@
     "prevAria": "Previous review",
     "nextAria": "Next review",
     "ctaButton": "Leave a review",
+    "readFull": "Read full review",
+    "fullReviewAria": "Full review",
     "closeAria": "Close",
     "modal": {
       "title": "Your Review",

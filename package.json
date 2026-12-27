@@ -14,7 +14,9 @@
     "test:vs041b": "tsx scripts/vs041b-mongo.test.ts",
     "test:vs042": "tsx scripts/vs042-reviews.test.ts",
     "test:vs043": "tsx scripts/vs043-booking-errors.test.ts",
-    "test:vs051": "tsx scripts/vs051-agent-client.test.ts"
+    "test:vs051": "tsx scripts/vs051-agent-client.test.ts",
+    "test:vs051b": "tsx scripts/vs051b-reviews-carousel.test.ts",
+    "test:vs051b-handlers": "tsx scripts/vs051b-reviews-handlers.test.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
@@ -50,6 +52,7 @@
     "eslint": "^9",
     "eslint-config-next": "15.5.31",
     "mongodb-memory-server": "^12.1.0",
+    "playwright": "^1.66.1",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.2.2",
     "tsx": "^4.23.16",
