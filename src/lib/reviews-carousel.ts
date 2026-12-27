@@ -76,3 +76,74 @@ export function isTextOverflowing(
 ): boolean {
   return scrollHeight - clientHeight > 1;
 }
+
+/** Movement above this distance counts as a drag, not a tap. */
+export const CAROUSEL_DRAG_CLICK_THRESHOLD_PX = 8;
+
+/**
+ * Keep the post-drag click suppressed long enough for a synthetic click,
+ * then release even if that click never arrives.
+ */
+export const CAROUSEL_CLICK_SUPPRESS_MS = 50;
+
+export type CarouselClickGuard = {
+  moved: boolean;
+  suppressUntil: number;
+};
+
+export function createCarouselClickGuard(): CarouselClickGuard {
+  return { moved: false, suppressUntil: 0 };
+}
+
+export function carouselDragStarted(guard: CarouselClickGuard): void {
+  guard.moved = false;
+}
+
+export function carouselDragMoved(
+  guard: CarouselClickGuard,
+  offsetX: number,
+): void {
+  if (Math.abs(offsetX) > CAROUSEL_DRAG_CLICK_THRESHOLD_PX) {
+    guard.moved = true;
+  }
+}
+
+function suppressCarouselClick(
+  guard: CarouselClickGuard,
+  now = Date.now(),
+): void {
+  guard.suppressUntil = now + CAROUSEL_CLICK_SUPPRESS_MS;
+}
+
+/** Returns whether this gesture moved far enough to suppress the following click. */
+export function carouselDragEnded(
+  guard: CarouselClickGuard,
+  now = Date.now(),
+): boolean {
+  const moved = guard.moved;
+  guard.moved = false;
+  if (moved) suppressCarouselClick(guard, now);
+  return moved;
+}
+
+export function carouselPointerCancelled(
+  guard: CarouselClickGuard,
+  now = Date.now(),
+): boolean {
+  const moved = guard.moved;
+  guard.moved = false;
+  if (moved) suppressCarouselClick(guard, now);
+  return moved;
+}
+
+export function shouldIgnoreCarouselClick(
+  guard: CarouselClickGuard,
+  now = Date.now(),
+): boolean {
+  return now < guard.suppressUntil;
+}
+
+export function releaseCarouselClickGuard(guard: CarouselClickGuard): void {
+  guard.moved = false;
+  guard.suppressUntil = 0;
+}

@@ -11,7 +11,13 @@ import {
 } from '@/lib/review-date';
 import {
   carouselCardMotion,
+  carouselDragEnded,
+  carouselDragMoved,
+  carouselDragStarted,
+  carouselPointerCancelled,
+  createCarouselClickGuard,
   isTextOverflowing,
+  shouldIgnoreCarouselClick,
   shouldShowCarouselNav,
 } from '@/lib/reviews-carousel';
 import {
@@ -100,7 +106,7 @@ const Reviews = ({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [fullReview, setFullReview] = useState<ReviewType | null>(null);
   const [overflowById, setOverflowById] = useState<Record<string, boolean>>({});
-  const dragMovedRef = useRef(false);
+  const clickGuardRef = useRef(createCarouselClickGuard());
   const prevOffsetRef = useRef<Record<string, number>>({});
   const fullReviewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const fullReviewCloseRef = useRef<HTMLButtonElement | null>(null);
@@ -238,7 +244,7 @@ const Reviews = ({
     review: ReviewType,
     trigger: HTMLButtonElement,
   ) => {
-    if (dragMovedRef.current) return;
+    if (shouldIgnoreCarouselClick(clickGuardRef.current)) return;
     fullReviewTriggerRef.current = trigger;
     setFullReview(review);
   };
@@ -507,16 +513,18 @@ const Reviews = ({
                     drag={card.visible ? 'x' : false}
                     dragConstraints={{ left: 0, right: 0 }}
                     onDragStart={() => {
-                      dragMovedRef.current = false;
+                      carouselDragStarted(clickGuardRef.current);
                     }}
                     onDrag={(_, info) => {
-                      if (Math.abs(info.offset.x) > 8) {
-                        dragMovedRef.current = true;
-                      }
+                      carouselDragMoved(clickGuardRef.current, info.offset.x);
                     }}
                     onDragEnd={(_, { offset: dragOffset }) => {
+                      carouselDragEnded(clickGuardRef.current);
                       if (dragOffset.x < -50) nextReview();
                       else if (dragOffset.x > 50) prevReview();
+                    }}
+                    onPointerCancel={() => {
+                      carouselPointerCancelled(clickGuardRef.current);
                     }}
                     aria-hidden={!card.visible}
                     style={{ pointerEvents: card.visible ? 'auto' : 'none' }}
@@ -528,8 +536,7 @@ const Reviews = ({
                           : 'pointer-events-none'
                     }`}
                     onClick={() => {
-                      if (dragMovedRef.current) {
-                        dragMovedRef.current = false;
+                      if (shouldIgnoreCarouselClick(clickGuardRef.current)) {
                         return;
                       }
                       if (card.offset === 1) nextReview();
@@ -656,49 +663,51 @@ const Reviews = ({
               initial={{ opacity: 0, scale: 0.97 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.97 }}
-              className="relative w-full max-w-lg max-h-[min(90vh,720px)] overflow-y-auto overflow-x-hidden p-8 md:p-10 rounded-[28px] glass shadow-2xl"
+              className="relative w-full max-w-lg max-h-[min(90vh,720px)] overflow-hidden p-8 md:p-10 rounded-[28px] glass shadow-2xl"
             >
               <button
                 ref={fullReviewCloseRef}
                 type="button"
                 onClick={closeFullReview}
                 aria-label={t('closeAria')}
-                className="absolute top-4 right-4 min-h-11 min-w-11 text-brand-ink/40 hover:text-brand-ink p-2"
+                className="absolute top-4 right-4 z-10 min-h-11 min-w-11 text-brand-ink/40 hover:text-brand-ink p-2"
               >
                 ✕
               </button>
 
-              <p
-                id="full-review-title"
-                className="font-cormorant italic text-[21px] md:text-[24px] leading-[1.6] text-brand-ink/85 mb-8 pr-8 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
-              >
-                “{fullReview.text}”
-              </p>
+              <div className="max-h-[min(calc(90vh-4rem),640px)] overflow-y-auto overflow-x-hidden">
+                <p
+                  id="full-review-title"
+                  className="font-cormorant italic text-[21px] md:text-[24px] leading-[1.6] text-brand-ink/85 mb-8 pr-8 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                >
+                  “{fullReview.text}”
+                </p>
 
-              <div className="flex items-end justify-between border-t border-brand-line pt-5 gap-4">
-                <div className="min-w-0">
-                  <h3 className="font-poppins text-[11px] uppercase tracking-[0.18em] text-brand-ink font-medium break-words">
-                    {fullReview.name}
-                  </h3>
-                  <span className="text-brand-bronze text-[10px] font-medium block mt-1.5">
-                    {fullReview.formattedDate ||
-                      formatReviewDateUTC(fullReview.createdAt)}
-                  </span>
-                </div>
-                <div className="text-[10px] uppercase tracking-[0.12em] font-medium text-right shrink-0">
-                  {fullReview.link && fullReview.link !== '#' ? (
-                    <Link
-                      href={fullReview.link}
-                      target="_blank"
-                      className="inline-flex items-center min-h-11 text-brand-bronze hover:text-brand-ink transition-colors"
-                    >
-                      {fullReview.source || t('sourceDefault')} ↗
-                    </Link>
-                  ) : (
-                    <span className="inline-flex items-center min-h-11 text-brand-muted">
-                      {fullReview.source || t('sourceDefault')}
+                <div className="flex items-end justify-between border-t border-brand-line pt-5 gap-4">
+                  <div className="min-w-0">
+                    <h3 className="font-poppins text-[11px] uppercase tracking-[0.18em] text-brand-ink font-medium break-words">
+                      {fullReview.name}
+                    </h3>
+                    <span className="text-brand-bronze text-[10px] font-medium block mt-1.5">
+                      {fullReview.formattedDate ||
+                        formatReviewDateUTC(fullReview.createdAt)}
                     </span>
-                  )}
+                  </div>
+                  <div className="text-[10px] uppercase tracking-[0.12em] font-medium text-right shrink-0">
+                    {fullReview.link && fullReview.link !== '#' ? (
+                      <Link
+                        href={fullReview.link}
+                        target="_blank"
+                        className="inline-flex items-center min-h-11 text-brand-bronze hover:text-brand-ink transition-colors"
+                      >
+                        {fullReview.source || t('sourceDefault')} ↗
+                      </Link>
+                    ) : (
+                      <span className="inline-flex items-center min-h-11 text-brand-muted">
+                        {fullReview.source || t('sourceDefault')}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             </motion.div>

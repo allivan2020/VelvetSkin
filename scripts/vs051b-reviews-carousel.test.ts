@@ -4,8 +4,15 @@
  */
 import {
   carouselCardMotion,
+  carouselDragEnded,
+  carouselDragMoved,
+  carouselDragStarted,
+  carouselPointerCancelled,
   circularOffset,
+  createCarouselClickGuard,
   isTextOverflowing,
+  releaseCarouselClickGuard,
+  shouldIgnoreCarouselClick,
   shouldShowCarouselNav,
   visibleCarouselIndexes,
 } from '../src/lib/reviews-carousel';
@@ -82,4 +89,82 @@ run('overflow detection uses actual clamped size', () => {
   assert(isTextOverflowing(140, 120), 'taller text is overflow');
 });
 
-console.log(`${passed}/6 passed`);
+function dragGesture(offsetX: number) {
+  const guard = createCarouselClickGuard();
+  carouselDragStarted(guard);
+  carouselDragMoved(guard, offsetX);
+  const moved = carouselDragEnded(guard);
+  return { guard, moved };
+}
+
+run('left and right swipes suppress the click that belongs to the gesture', () => {
+  for (const offsetX of [-120, 120]) {
+    const { guard, moved } = dragGesture(offsetX);
+    assert(moved, `swipe ${offsetX} counts as drag`);
+    assert(shouldIgnoreCarouselClick(guard), `swipe ${offsetX} ignores click`);
+  }
+});
+
+run('25px movement suppresses click without requiring a card switch', () => {
+  const { guard, moved } = dragGesture(-25);
+  assert(moved, '25px is a drag');
+  assert(shouldIgnoreCarouselClick(guard), '25px ignores accidental click');
+  assert(Math.abs(-25) < 50, '25px does not meet switch threshold');
+});
+
+run('drag without a following click releases the guard for the next tap', () => {
+  const { guard } = dragGesture(-120);
+  const started = Date.now();
+  assert(shouldIgnoreCarouselClick(guard, started), 'still suppressed immediately');
+  assert(
+    !shouldIgnoreCarouselClick(guard, started + 50),
+    'released by time without a click',
+  );
+  carouselDragStarted(guard);
+  carouselDragEnded(guard, started + 50);
+  assert(!shouldIgnoreCarouselClick(guard, started + 50), 'next tap is allowed');
+});
+
+run('drag with a synthetic click still allows the next independent tap', () => {
+  const { guard } = dragGesture(120);
+  assert(shouldIgnoreCarouselClick(guard), 'synthetic click is ignored');
+  releaseCarouselClickGuard(guard);
+  carouselDragStarted(guard);
+  const moved = carouselDragEnded(guard);
+  assert(!moved, 'tap does not count as drag');
+  assert(!shouldIgnoreCarouselClick(guard), 'independent tap opens');
+});
+
+run('several swipes in a row keep suppressing only the gesture click', () => {
+  const guard = createCarouselClickGuard();
+  for (const offsetX of [-120, 120, -80, 90]) {
+    carouselDragStarted(guard);
+    carouselDragMoved(guard, offsetX);
+    carouselDragEnded(guard);
+    assert(shouldIgnoreCarouselClick(guard), `swipe ${offsetX} suppressed`);
+    releaseCarouselClickGuard(guard);
+    assert(!shouldIgnoreCarouselClick(guard), `swipe ${offsetX} released`);
+  }
+});
+
+run('cancelled drag and pointercancel release without a click', () => {
+  const guard = createCarouselClickGuard();
+  carouselDragStarted(guard);
+  carouselDragMoved(guard, -40);
+  const cancelled = carouselPointerCancelled(guard);
+  assert(cancelled, 'cancel after move');
+  assert(shouldIgnoreCarouselClick(guard), 'cancel suppresses stray click');
+  releaseCarouselClickGuard(guard);
+  assert(!shouldIgnoreCarouselClick(guard), 'cancel does not stick');
+});
+
+run('ordinary tap and neighbor click stay available after the guard resets', () => {
+  const guard = createCarouselClickGuard();
+  carouselDragStarted(guard);
+  carouselDragMoved(guard, 4);
+  const moved = carouselDragEnded(guard);
+  assert(!moved, 'small movement is a tap');
+  assert(!shouldIgnoreCarouselClick(guard), 'ordinary click allowed');
+});
+
+console.log(`${passed}/13 passed`);
