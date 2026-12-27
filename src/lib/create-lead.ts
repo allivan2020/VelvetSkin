@@ -46,6 +46,10 @@ import {
   waitForCompletedLead,
   type PreparedLeadPayload,
 } from '@/lib/lead-idempotency';
+import {
+  LEAD_CONFLICT_CODE,
+  LEAD_IN_PROGRESS_CODE,
+} from '@/lib/lead-submit-error';
 import { NextResponse } from 'next/server';
 
 const AI_SUMMARY_TIMEOUT_MS = 3_000;
@@ -137,14 +141,23 @@ function replayResponse(leadId: unknown) {
 }
 
 function conflictResponse() {
-  return errorResponse(
-    'Цей ключ заявки вже використано з іншими даними.',
-    409,
+  return NextResponse.json(
+    {
+      error: 'Цей ключ заявки вже використано з іншими даними.',
+      code: LEAD_CONFLICT_CODE,
+    },
+    { status: 409 },
   );
 }
 
 function inProgressResponse() {
-  return errorResponse('Заявка ще зберігається. Спробуйте ще раз.', 409);
+  return NextResponse.json(
+    {
+      error: 'Заявка ще зберігається. Спробуйте ще раз.',
+      code: LEAD_IN_PROGRESS_CODE,
+    },
+    { status: 409 },
+  );
 }
 
 async function prepareLeadPayload(input: {

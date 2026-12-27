@@ -222,7 +222,15 @@
       "phone": "Please enter a valid phone number.",
       "captcha": "Please verify that you are not a robot.",
       "time": "Please choose a preferred time.",
-      "server": "Submission error. Please try again later."
+      "invalid": "Please check the entered details and try again.",
+      "captchaSubmit": "Captcha could not be verified. Please confirm you are not a robot and try again.",
+      "conflict": "This request was already sent with different details. Change the details or refresh the page.",
+      "inProgress": "The request is still being saved. Please wait and try again.",
+      "rateLimit": "Too many attempts. Please wait a minute and try again.",
+      "unavailable": "The service is temporarily unavailable. Please try again later.",
+      "network": "No connection. Check your internet and send the request again.",
+      "unconfirmed": "The submission result was not confirmed. Please send the request again.",
+      "server": "Could not send the request. Please try again."
     }
   },
   "NotFound": {
@@ -282,7 +290,15 @@
       "contact": "Enter a valid number (+380...) or @username",
       "telegram": "Enter a valid Telegram handle (e.g., @username)",
       "captcha": "Please verify that you are not a robot.",
-      "server": "Could not send the request. Check the details and try again."
+      "invalid": "Please check the entered details and try again.",
+      "captchaSubmit": "Captcha could not be verified. Please confirm you are not a robot and try again.",
+      "conflict": "This request was already sent with different details. Change the details or refresh the page.",
+      "inProgress": "The request is still being saved. Please wait and try again.",
+      "rateLimit": "Too many attempts. Please wait a minute and try again.",
+      "unavailable": "The service is temporarily unavailable. Please try again later.",
+      "network": "No connection. Check your internet and send the request again.",
+      "unconfirmed": "The submission result was not confirmed. Please send the request again.",
+      "server": "Could not send the request. Please try again."
     }
   }
 }

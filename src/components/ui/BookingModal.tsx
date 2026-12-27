@@ -11,6 +11,10 @@ import {
   fingerprintLeadPayload,
   readLeadSuccess,
 } from '@/lib/lead-submit-key';
+import {
+  classifyLeadSubmitFailure,
+  leadSubmitErrorMessageKey,
+} from '@/lib/lead-submit-error';
 
 const TURNSTILE_SITE_KEY =
   process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '0x4AAAAAACppbzwvZa1GFBX5';
@@ -37,6 +41,8 @@ const BookingModal = () => {
   const [preferredTime, setPreferredTime] = useState<PreferredTime>('');
   const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [captchaError, setCaptchaError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const closeModal = useCallback(() => {
     if (submittingRef.current) return;
@@ -45,6 +51,8 @@ const BookingModal = () => {
       setStatus('idle');
       setCaptchaToken(null);
       setValidationError(null);
+      setCaptchaError(null);
+      setSubmitError(null);
       setPreferredTime('');
       setFormData({ name: '', phone: '+380', service: '' });
       submittingRef.current = false;
@@ -91,6 +99,7 @@ const BookingModal = () => {
     e.preventDefault();
     if (submittingRef.current || status === 'loading') return;
     setValidationError(null);
+    setCaptchaError(null);
 
     if (formData.phone.length < 13) {
       setValidationError(t('errors.phone'));
@@ -103,7 +112,7 @@ const BookingModal = () => {
     }
 
     if (!captchaToken) {
-      setValidationError(t('errors.captcha'));
+      setCaptchaError(t('errors.captcha'));
       return;
     }
 
@@ -125,6 +134,7 @@ const BookingModal = () => {
 
     submittingRef.current = true;
     setStatus('loading');
+    setSubmitError(null);
 
     try {
       const res = await fetch('/api/leads', {
@@ -146,20 +156,26 @@ const BookingModal = () => {
 
       const leadId = readLeadSuccess(data);
       if (!res.ok || !leadId) {
-        const message =
-          data && typeof data === 'object' && 'error' in data
-            ? String((data as { error?: unknown }).error || '')
-            : '';
-        throw new Error(message || 'Server error');
+        const kind = classifyLeadSubmitFailure({
+          status: res.status,
+          body: data,
+        });
+        setSubmitError(t(leadSubmitErrorMessageKey(kind)));
+        setStatus('idle');
+        setCaptchaToken(null);
+        turnstileRef.current?.reset();
+        return;
       }
 
       idempotencyKeyRef.current = createLeadIdempotencyKey();
       payloadFingerprintRef.current = '';
+      setSubmitError(null);
       setStatus('success');
       setTimeout(closeModal, 8000);
     } catch (error) {
       console.error('Submit error:', error);
-      setStatus('error');
+      setSubmitError(t('errors.network'));
+      setStatus('idle');
       setCaptchaToken(null);
       turnstileRef.current?.reset();
     } finally {
@@ -341,12 +357,11 @@ const BookingModal = () => {
                       siteKey={TURNSTILE_SITE_KEY}
                       onSuccess={(token) => {
                         setCaptchaToken(token);
-                        setValidationError(null);
-                        if (status === 'error') setStatus('idle');
+                        setCaptchaError(null);
                       }}
                       onError={() => {
                         setCaptchaToken(null);
-                        setValidationError(t('errors.captcha'));
+                        setCaptchaError(t('errors.captcha'));
                       }}
                       onExpire={() => setCaptchaToken(null)}
                       options={{
@@ -357,14 +372,30 @@ const BookingModal = () => {
                     />
                   </div>
 
-                  {(status === 'error' || validationError) && (
+                  {(validationError || captchaError || submitError) && (
                     <motion.div
                       initial={{ opacity: 0 }}
                       animate={{ opacity: 1 }}
-                      className="flex items-center justify-center gap-2 text-red-500 text-sm font-medium bg-red-50/80 p-3 rounded-xl"
+                      className="flex flex-col items-center justify-center gap-2 text-red-500 text-sm font-medium bg-red-50/80 p-3 rounded-xl"
                     >
-                      <AlertCircle size={16} />
-                      <span>{validationError || t('errors.server')}</span>
+                      {validationError && (
+                        <div className="flex items-center justify-center gap-2" data-error="validation">
+                          <AlertCircle size={16} />
+                          <span>{validationError}</span>
+                        </div>
+                      )}
+                      {captchaError && (
+                        <div className="flex items-center justify-center gap-2" data-error="captcha">
+                          <AlertCircle size={16} />
+                          <span>{captchaError}</span>
+                        </div>
+                      )}
+                      {submitError && (
+                        <div className="flex items-center justify-center gap-2" data-error="submit">
+                          <AlertCircle size={16} />
+                          <span>{submitError}</span>
+                        </div>
+                      )}
                     </motion.div>
                   )}
 
