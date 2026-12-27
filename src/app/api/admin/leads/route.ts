@@ -5,6 +5,13 @@ import { serializeLeadForAdmin } from '@/lib/crm-serialize';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
 import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
+import {
+  decodeLeadsCursor,
+  encodeLeadsCursor,
+  OPEN_LEADS_SORT,
+  openLeadsQuery,
+  parseLeadsLimit,
+} from '@/lib/leads-pagination';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
 import {
@@ -12,27 +19,41 @@ import {
   MONGO_UNAVAILABLE_MESSAGE,
 } from '@/lib/mongo-unavailable';
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
+    const { searchParams } = new URL(req.url);
+    const limit = parseLeadsLimit(searchParams.get('limit'));
+    if (limit == null) {
+      return errorResponse('Невірний ліміт', 400);
+    }
+
+    const cursorRaw = searchParams.get('cursor');
+    const cursor = cursorRaw ? decodeLeadsCursor(cursorRaw) : null;
+    if (cursorRaw && !cursor) {
+      return errorResponse('Невірний курсор', 400);
+    }
+
     await connectToDatabase();
-    const leads = await findCollectionWithAbort(
+    const rows = await findCollectionWithAbort(
       Lead.collection.name,
-      {
-        $or: [
-          { status: { $in: ['Новий', 'В роботі'] } },
-          { status: { $exists: false } },
-          { status: null },
-        ],
-      },
-      { sort: { createdAt: -1 } },
+      openLeadsQuery(cursor),
+      { sort: { ...OPEN_LEADS_SORT }, limit: limit + 1 },
     );
-    return NextResponse.json(
-      leads.map((lead) =>
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page[page.length - 1] as
+      | { _id: unknown; createdAt?: unknown }
+      | undefined;
+
+    return NextResponse.json({
+      leads: page.map((lead) =>
         sanitizeLeadForAdmin(
           serializeLeadForAdmin(lead as Record<string, unknown>),
         ),
       ),
-    );
+      nextCursor: hasMore && last ? encodeLeadsCursor(last) : null,
+      hasMore,
+    });
   } catch (e) {
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import toast, { Toaster } from 'react-hot-toast';
 import ConfirmModal from './ConfirmModal';
 import AcceptLeadModal from './AcceptLeadModal';
@@ -72,14 +72,55 @@ function formatRetryWait(waitMs: number): string {
   return `Повторна відправка буде доступна через ${minutes} хв.`;
 }
 
+type LeadsPageResponse = {
+  leads?: Lead[];
+  nextCursor?: string | null;
+  hasMore?: boolean;
+};
+
+function parseLeadsPage(data: unknown): {
+  leads: Lead[];
+  nextCursor: string | null;
+  hasMore: boolean;
+} {
+  if (Array.isArray(data)) {
+    return { leads: data as Lead[], nextCursor: null, hasMore: false };
+  }
+  const page = (data || {}) as LeadsPageResponse;
+  return {
+    leads: Array.isArray(page.leads) ? page.leads : [],
+    nextCursor: page.nextCursor || null,
+    hasMore: Boolean(page.hasMore && page.nextCursor),
+  };
+}
+
+function mergeLeads(current: Lead[], incoming: Lead[], removed: Set<string>) {
+  const seen = new Set(current.map((lead) => lead._id));
+  const next = [...current];
+  for (const lead of incoming) {
+    if (removed.has(lead._id) || seen.has(lead._id)) continue;
+    seen.add(lead._id);
+    next.push(lead);
+  }
+  return next;
+}
+
 export default function LeadsTab() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [resendingId, setResendingId] = useState<string | null>(null);
   const [confirmUnknownLead, setConfirmUnknownLead] = useState<Lead | null>(
     null,
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const requestSeqRef = useRef(0);
+  const loadMoreLockRef = useRef(false);
+  const removedIdsRef = useRef(new Set<string>());
 
   const [actionModal, setActionModal] = useState<{
     isOpen: boolean;
@@ -95,18 +136,63 @@ export default function LeadsTab() {
   };
 
   const fetchLeads = useCallback(async () => {
+    const requestId = ++requestSeqRef.current;
+    setLoadError(null);
     try {
-      const res = await fetch('/api/admin/leads');
-      if (res.ok) {
-        const data = await res.json();
-        setLeads(data);
+      const res = await fetch('/api/admin/leads?limit=30');
+      if (requestId !== requestSeqRef.current) return;
+      if (!res.ok) {
+        setLoadError('Помилка завантаження лідів');
+        toast.error('Помилка завантаження лідів');
+        return;
       }
+      const page = parseLeadsPage(await res.json());
+      if (requestId !== requestSeqRef.current) return;
+      setLeads(page.leads.filter((lead) => !removedIdsRef.current.has(lead._id)));
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+      setLoadMoreError(null);
     } catch {
+      if (requestId !== requestSeqRef.current) return;
+      setLoadError('Помилка завантаження лідів');
       toast.error('Помилка завантаження лідів');
     } finally {
-      setLoading(false);
+      if (requestId === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
+
+  const loadMoreLeads = useCallback(async () => {
+    if (!hasMore || !nextCursor || loadMoreLockRef.current) return;
+    loadMoreLockRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    const requestId = requestSeqRef.current;
+    try {
+      const res = await fetch(
+        `/api/admin/leads?limit=30&cursor=${encodeURIComponent(nextCursor)}`,
+      );
+      if (requestId !== requestSeqRef.current) return;
+      if (!res.ok) {
+        setLoadMoreError('Не вдалося завантажити ще заявки');
+        toast.error('Не вдалося завантажити ще заявки');
+        return;
+      }
+      const page = parseLeadsPage(await res.json());
+      if (requestId !== requestSeqRef.current) return;
+      setLeads((prev) => mergeLeads(prev, page.leads, removedIdsRef.current));
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } catch {
+      if (requestId !== requestSeqRef.current) return;
+      setLoadMoreError('Не вдалося завантажити ще заявки');
+      toast.error('Не вдалося завантажити ще заявки');
+    } finally {
+      loadMoreLockRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [hasMore, nextCursor]);
 
   useEffect(() => {
     let isMounted = true;
@@ -166,6 +252,7 @@ export default function LeadsTab() {
       throw error;
     }
 
+    removedIdsRef.current.add(lead._id);
     setLeads((prev) => prev.filter((l) => l._id !== lead._id));
     setActionModal({ isOpen: false, type: null, lead: null });
 
@@ -226,7 +313,11 @@ export default function LeadsTab() {
       };
       if (data.retryWait) {
         toast.error(formatRetryWait(data.retryWaitMs || 1000));
-        await fetchLeads();
+        if (data.lead) {
+          setLeads((prev) =>
+            prev.map((item) => (item._id === lead._id ? { ...item, ...data.lead } : item)),
+          );
+        }
         return;
       }
       const stillProblem = data.lead ? leadNotifyProblem(data.lead) : true;
@@ -235,7 +326,11 @@ export default function LeadsTab() {
       } else {
         toast.success('Недоставлені повідомлення надіслано');
       }
-      await fetchLeads();
+      if (data.lead) {
+        setLeads((prev) =>
+          prev.map((item) => (item._id === lead._id ? { ...item, ...data.lead } : item)),
+        );
+      }
     } catch {
       toast.error('Не вдалося повторити відправку');
     } finally {
@@ -251,8 +346,21 @@ export default function LeadsTab() {
         body: JSON.stringify({ id: lead._id, action: 'resolve' }),
       });
       if (!res.ok) throw new Error();
+      const data = (await res.json()) as { lead?: Lead };
       toast.success('Проблему доставки закрито');
-      await fetchLeads();
+      if (data.lead) {
+        setLeads((prev) =>
+          prev.map((item) => (item._id === lead._id ? { ...item, ...data.lead } : item)),
+        );
+      } else {
+        setLeads((prev) =>
+          prev.map((item) =>
+            item._id === lead._id
+              ? { ...item, notifyResolvedAt: new Date().toISOString() }
+              : item,
+          ),
+        );
+      }
     } catch {
       toast.error('Не вдалося закрити проблему доставки');
     }
@@ -262,6 +370,7 @@ export default function LeadsTab() {
     const lead = actionModal.lead;
     if (!lead) return;
 
+    removedIdsRef.current.add(lead._id);
     setLeads((prev) => prev.filter((l) => l._id !== lead._id));
 
     try {
@@ -274,8 +383,11 @@ export default function LeadsTab() {
         throw new Error();
       }
     } catch {
+      removedIdsRef.current.delete(lead._id);
       toast.error('Помилка');
-      fetchLeads();
+      setLeads((prev) =>
+        prev.some((item) => item._id === lead._id) ? prev : [...prev, lead],
+      );
     } finally {
       setActionModal({ isOpen: false, type: null, lead: null });
     }
@@ -290,6 +402,28 @@ export default function LeadsTab() {
         Завантаження нових заявок...
       </div>
     );
+
+  if (loadError && leads.length === 0) {
+    return (
+      <div className="space-y-4">
+        <Toaster position="top-right" />
+        <h2 className="text-xl font-bold text-gray-800">Нові заявки</h2>
+        <div className="py-10 text-center">
+          <p className="text-red-600 font-medium mb-4">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void fetchLeads();
+            }}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#c49f2d] text-white shadow-md"
+          >
+            Повторити завантаження
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -476,6 +610,41 @@ export default function LeadsTab() {
           ))}
         </div>
       )}
+
+      {loadMoreError ? (
+        <div className="pt-2 text-center">
+          <p className="text-sm text-red-600 mb-3">{loadMoreError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              void loadMoreLeads();
+            }}
+            disabled={loadingMore}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] disabled:opacity-60"
+          >
+            Повторити завантаження
+          </button>
+        </div>
+      ) : null}
+
+      {hasMore && !loadMoreError ? (
+        <div className="pt-2 text-center">
+          <button
+            type="button"
+            onClick={() => {
+              void loadMoreLeads();
+            }}
+            disabled={loadingMore}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] hover:bg-[#f7f3ee] disabled:opacity-60"
+          >
+            {loadingMore ? 'Завантаження...' : 'Завантажити ще'}
+          </button>
+        </div>
+      ) : null}
+
+      {loadingMore && !hasMore ? (
+        <p className="pt-2 text-center text-sm text-gray-400">Завантаження...</p>
+      ) : null}
     </div>
   );
 }
