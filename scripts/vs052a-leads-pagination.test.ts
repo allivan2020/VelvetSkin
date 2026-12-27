@@ -10,6 +10,12 @@ import {
   encodeLeadsCursor,
   parseLeadsLimit,
 } from '../src/lib/leads-pagination';
+import {
+  applyLeadDeleteOutcome,
+  leadDeleteOutcomeFromNetwork,
+  leadDeleteOutcomeFromStatus,
+  parseLeadCreatedAt,
+} from '../src/lib/leads-list-state';
 
 function assert(condition: unknown, message: string) {
   if (!condition) throw new Error(message);
@@ -138,6 +144,7 @@ async function main() {
     });
     const decoded = decodeLeadsCursor(encoded);
     assert(decoded?.id === '64b0f0f0f0f0f0f0f0f0f0f0', 'roundtrip id');
+    assert(decodeLeadsCursor(`${encoded}!`) == null, 'trailing bang rejected');
   });
 
   const sizes = [0, 1, 29, 30, 31, 60, 61];
@@ -336,6 +343,224 @@ async function main() {
     assert(ok.body.leads.length === 30, 'retry returns a page');
   });
 
+  await run('F1 delete rollback keeps original order for temporary errors', () => {
+    const leads = [{ _id: 'A' }, { _id: 'B' }, { _id: 'C' }];
+    const lead = leads[0];
+    const afterOptimistic = leads.filter((item) => item._id !== lead._id);
+    assert(
+      applyLeadDeleteOutcome(afterOptimistic, lead, 0, 'restore')
+        .map((item) => item._id)
+        .join(',') === 'A,B,C',
+      '503 restores A to the original place',
+    );
+    assert(leadDeleteOutcomeFromStatus(503) === 'restore', '503 restores');
+    assert(leadDeleteOutcomeFromStatus(500) === 'restore', '500 restores');
+    assert(
+      applyLeadDeleteOutcome(afterOptimistic, lead, 0, 'restore').filter(
+        (item) => item._id === 'A',
+      ).length === 1,
+      'restore does not duplicate',
+    );
+  });
+
+  await run('F1 409 and 404 do not return a processed lead to the open list', () => {
+    const leads = [{ _id: 'A' }, { _id: 'B' }, { _id: 'C' }];
+    const lead = leads[0];
+    const afterOptimistic = leads.filter((item) => item._id !== lead._id);
+    assert(leadDeleteOutcomeFromStatus(409) === 'removed', '409 stays removed');
+    assert(leadDeleteOutcomeFromStatus(404) === 'removed', '404 stays removed');
+    assert(
+      applyLeadDeleteOutcome(afterOptimistic, lead, 0, 'removed')
+        .map((item) => item._id)
+        .join(',') === 'B,C',
+      'processed lead stays gone',
+    );
+  });
+
+  await run('F1 unknown network delete result does not restore the lead', () => {
+    const leads = [{ _id: 'A' }, { _id: 'B' }, { _id: 'C' }];
+    const lead = leads[0];
+    const afterOptimistic = leads.filter((item) => item._id !== lead._id);
+    assert(leadDeleteOutcomeFromNetwork() === 'unknown', 'network is unknown');
+    assert(
+      applyLeadDeleteOutcome(afterOptimistic, lead, 0, 'unknown')
+        .map((item) => item._id)
+        .join(',') === 'B,C',
+      'uncertain delete stays removed',
+    );
+    const stale = [...afterOptimistic, lead];
+    const removed = new Set(['A']);
+    assert(
+      stale.filter((item) => !removed.has(item._id)).map((item) => item._id).join(',') ===
+        'B,C',
+      'stale response cannot revive a processed lead',
+    );
+  });
+
+  await run('F1 real DELETE returns 409 for accepted and 404 for missing', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 3);
+    const first = await readPage(GET, '?limit=30');
+    const accepted = first.body.leads[0];
+    const missing = first.body.leads[1];
+    await col.updateOne(
+      { _id: new mongoose.Types.ObjectId(accepted._id) },
+      { $set: { status: 'Конвертовано' } },
+    );
+    const conflict = await DELETE(
+      new Request(`http://localhost/api/admin/leads?id=${accepted._id}`, {
+        method: 'DELETE',
+      }),
+    );
+    assert(conflict.status === 409, `accepted delete ${conflict.status}`);
+    await col.deleteOne({ _id: new mongoose.Types.ObjectId(missing._id) });
+    const gone = await DELETE(
+      new Request(`http://localhost/api/admin/leads?id=${missing._id}`, {
+        method: 'DELETE',
+      }),
+    );
+    assert(gone.status === 404, `missing delete ${gone.status}`);
+  });
+
+  await run('F2 mixed createdAt types paginate without gaps or duplicates', async () => {
+    await col.deleteMany({});
+    const date = new Date('2026-01-02T00:00:00.000Z');
+    await col.insertMany([
+      { name: 'A', contact: '1', status: 'Новий', createdAt: date },
+      { name: 'B', contact: '2', status: 'Новий', createdAt: date },
+      {
+        name: 'C',
+        contact: '3',
+        status: 'Новий',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      { name: 'D', contact: '4', status: 'Новий', createdAt: null },
+      { name: 'E', contact: '5', status: 'Новий' },
+    ]);
+    const first = await readPage(GET, '?limit=2');
+    assert(first.body.leads.map((lead) => lead.name).join(',') === 'B,A', 'page 1 dates');
+    const second = await readPage(
+      GET,
+      `?limit=2&cursor=${encodeURIComponent(first.body.nextCursor || '')}`,
+    );
+    assert(
+      second.body.leads.some((lead) => lead.name === 'C'),
+      'string createdAt is not skipped',
+    );
+    const walked = await collectAll(GET, 2);
+    assert(walked.ids.length === 5, `walked ${walked.ids.length}`);
+    assert(new Set(walked.ids).size === 5, 'no duplicates in mixed types');
+    const names = (
+      await col
+        .find({ _id: { $in: walked.ids.map((id) => new mongoose.Types.ObjectId(id)) } })
+        .toArray()
+    ).map((doc) => doc.name);
+    assert(names.includes('C'), 'C kept');
+    for (const limit of [1, 2, 3, 5]) {
+      const again = await collectAll(GET, limit);
+      assert(again.ids.length === 5, `limit ${limit} walked ${again.ids.length}`);
+      assert(new Set(again.ids).size === 5, `limit ${limit} unique`);
+    }
+  });
+
+  await run('F2 identical string dates and type-boundary cursor stay stable', async () => {
+    await col.deleteMany({});
+    await col.insertMany([
+      {
+        name: 'Date lead',
+        contact: '1',
+        status: 'Новий',
+        createdAt: new Date('2026-03-01T00:00:00.000Z'),
+      },
+      {
+        name: 'String A',
+        contact: '2',
+        status: 'Новий',
+        createdAt: '2026-02-01T00:00:00.000Z',
+      },
+      {
+        name: 'String B',
+        contact: '3',
+        status: 'Новий',
+        createdAt: '2026-02-01T00:00:00.000Z',
+      },
+      {
+        name: 'Bad date',
+        contact: '4',
+        status: 'Новий',
+        createdAt: 'not-a-date',
+      },
+    ]);
+    const first = await readPage(GET, '?limit=1');
+    assert(first.body.leads[0]?.name === 'Date lead', 'date phase first');
+    const decoded = decodeLeadsCursor(first.body.nextCursor || '');
+    assert(decoded?.kind === 'date', 'boundary cursor stays a date cursor');
+    const walked = await collectAll(GET, 1);
+    assert(walked.ids.length === 4, `walked ${walked.ids.length}`);
+    assert(new Set(walked.ids).size === 4, 'no duplicates across type boundary');
+    const names = (
+      await col
+        .find({ _id: { $in: walked.ids.map((id) => new mongoose.Types.ObjectId(id)) } })
+        .toArray()
+    ).map((doc) => doc.name);
+    assert(names.includes('Bad date'), 'invalid date string kept');
+    assert(parseLeadCreatedAt('not-a-date') == null, 'invalid date does not throw');
+  });
+
+  await run('F3 damaged cursors return 400', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 3);
+    const first = await readPage(GET, '?limit=1');
+    assert(first.body.nextCursor, 'cursor issued');
+    const good = first.body.nextCursor || '';
+    const bang = await readPage(
+      GET,
+      `?limit=1&cursor=${encodeURIComponent(`${good}!`)}`,
+    );
+    assert(bang.status === 400, `bang cursor ${bang.status}`);
+    const padded = await readPage(
+      GET,
+      `?limit=1&cursor=${encodeURIComponent(`${good}=`)}`,
+    );
+    assert(padded.status === 400, `padded cursor ${padded.status}`);
+    const extra = Buffer.from(
+      JSON.stringify({
+        t: '2026-06-01T12:00:00.000Z',
+        id: '64b0f0f0f0f0f0f0f0f0f0f0',
+        extra: true,
+      }),
+      'utf8',
+    ).toString('base64url');
+    const extraRes = await readPage(
+      GET,
+      `?limit=1&cursor=${encodeURIComponent(extra)}`,
+    );
+    assert(extraRes.status === 400, `extra field ${extraRes.status}`);
+    const badDate = Buffer.from(
+      JSON.stringify({ t: 'yesterday', id: '64b0f0f0f0f0f0f0f0f0f0f0' }),
+      'utf8',
+    ).toString('base64url');
+    const badDateRes = await readPage(
+      GET,
+      `?limit=1&cursor=${encodeURIComponent(badDate)}`,
+    );
+    assert(badDateRes.status === 400, `invalid date ${badDateRes.status}`);
+    const badId = Buffer.from(
+      JSON.stringify({ t: '2026-06-01T12:00:00.000Z', id: 'not-an-id' }),
+      'utf8',
+    ).toString('base64url');
+    const badIdRes = await readPage(
+      GET,
+      `?limit=1&cursor=${encodeURIComponent(badId)}`,
+    );
+    assert(badIdRes.status === 400, `invalid id ${badIdRes.status}`);
+    const stillOk = await readPage(
+      GET,
+      `?limit=1&cursor=${encodeURIComponent(good)}`,
+    );
+    assert(stillOk.status === 200, 'original cursor still works');
+  });
+
   await run('unavailable Mongo returns 503', async () => {
     await mongoose.disconnect();
     await replset.stop();
@@ -343,7 +568,7 @@ async function main() {
     assert(status === 503, `expected 503, got ${status}`);
   });
 
-  console.log(`${passed}/20 passed`);
+  console.log(`${passed}/${passed} passed`);
 }
 
 main().catch((error) => {

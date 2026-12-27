@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
-import connectToDatabase from '@/lib/mongodb';
-import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
+import {
+  CRM_READ_BUDGET_MS,
+  findCollectionWithAbort,
+  remainingBudget,
+} from '@/lib/mongo-abort';
 import { serializeLeadForAdmin } from '@/lib/crm-serialize';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
@@ -8,9 +12,12 @@ import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
 import {
   decodeLeadsCursor,
   encodeLeadsCursor,
+  nextLeadsPhase,
   OPEN_LEADS_SORT,
-  openLeadsQuery,
+  openLeadsPhaseQuery,
   parseLeadsLimit,
+  startLeadsPhase,
+  type LeadsCursorKind,
 } from '@/lib/leads-pagination';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
@@ -34,11 +41,28 @@ export async function GET(req: Request) {
     }
 
     await connectToDatabase();
-    const rows = await findCollectionWithAbort(
-      Lead.collection.name,
-      openLeadsQuery(cursor),
-      { sort: { ...OPEN_LEADS_SORT }, limit: limit + 1 },
-    );
+    const deadline = Date.now() + CRM_READ_BUDGET_MS;
+    const rows: Record<string, unknown>[] = [];
+    let phase: LeadsCursorKind | null = startLeadsPhase(cursor);
+    let phaseCursor = cursor;
+    while (phase && rows.length < limit + 1) {
+      const timeoutMs = remainingBudget(deadline);
+      if (timeoutMs <= 0) {
+        throw new MongoUnavailableError('MongoDB operation timed out');
+      }
+      const batch = await findCollectionWithAbort(
+        Lead.collection.name,
+        openLeadsPhaseQuery(phase, phaseCursor),
+        {
+          sort: { ...OPEN_LEADS_SORT },
+          limit: limit + 1 - rows.length,
+          timeoutMs,
+        },
+      );
+      rows.push(...(batch as Record<string, unknown>[]));
+      phase = nextLeadsPhase(phase);
+      phaseCursor = null;
+    }
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const last = page[page.length - 1] as

@@ -6,6 +6,12 @@ import ConfirmModal from './ConfirmModal';
 import AcceptLeadModal from './AcceptLeadModal';
 import { format } from 'date-fns';
 import { generateAndDownloadICS } from '@/lib/ics';
+import {
+  applyLeadDeleteOutcome,
+  leadDeleteOutcomeFromNetwork,
+  leadDeleteOutcomeFromStatus,
+  parseLeadCreatedAt,
+} from '@/lib/leads-list-state';
 
 type NotifyStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
 
@@ -370,6 +376,7 @@ export default function LeadsTab() {
     const lead = actionModal.lead;
     if (!lead) return;
 
+    const restoreIndex = leads.findIndex((item) => item._id === lead._id);
     removedIdsRef.current.add(lead._id);
     setLeads((prev) => prev.filter((l) => l._id !== lead._id));
 
@@ -377,17 +384,23 @@ export default function LeadsTab() {
       const res = await fetch(`/api/admin/leads?id=${lead._id}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
-        toast.success('Видалено');
-      } else {
-        throw new Error();
+      const outcome = leadDeleteOutcomeFromStatus(res.status);
+      if (outcome === 'removed') {
+        if (res.ok) {
+          toast.success('Видалено');
+        } else if (res.status === 409) {
+          toast.error('Прийняту заявку не можна видалити.');
+        }
+        return;
       }
-    } catch {
       removedIdsRef.current.delete(lead._id);
       toast.error('Помилка');
       setLeads((prev) =>
-        prev.some((item) => item._id === lead._id) ? prev : [...prev, lead],
+        applyLeadDeleteOutcome(prev, lead, restoreIndex, 'restore'),
       );
+    } catch {
+      leadDeleteOutcomeFromNetwork();
+      toast.error('Результат видалення невідомий');
     } finally {
       setActionModal({ isOpen: false, type: null, lead: null });
     }
@@ -472,7 +485,9 @@ export default function LeadsTab() {
         </p>
       ) : (
         <div className="grid md:grid-cols-2 gap-4">
-          {leads.map((lead) => (
+          {leads.map((lead) => {
+            const createdAt = parseLeadCreatedAt(lead.createdAt);
+            return (
             <div
               key={lead._id}
               className="p-5 border rounded-2xl bg-white shadow-sm border-gray-100 flex flex-col justify-between hover:border-blue-200 transition-all duration-300"
@@ -488,9 +503,7 @@ export default function LeadsTab() {
                     </span>
                   </div>
                   <span className="text-[11px] text-gray-400 font-medium">
-                    {lead.createdAt
-                      ? format(new Date(lead.createdAt), 'dd.MM.yyyy, HH:mm')
-                      : ''}
+                    {createdAt ? format(createdAt, 'dd.MM.yyyy, HH:mm') : ''}
                   </span>
                 </div>
 
@@ -607,7 +620,8 @@ export default function LeadsTab() {
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
