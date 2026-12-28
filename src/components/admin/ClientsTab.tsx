@@ -7,14 +7,17 @@ import AddVisitModal from './AddVisitModal';
 import NextAppointmentModal from './NextAppointmentModal';
 import { formatSlotUk } from '@/lib/appointments';
 import {
+  applyReconciledClient,
   clientDeleteOutcomeFromStatus,
+  clientUpdatesPersisted,
   clientWriteOutcomeFromNetwork,
-  clientWriteOutcomeFromStatus,
+  interpretPatchResponse,
   mergeClientsById,
   parseClientStateResponseText,
   readClientFromStateBody,
+  readPatchClientBody,
   reconcileUnknownClientCheck,
-  replaceClientById,
+  selectionStillCurrent,
 } from '@/lib/clients-list-state';
 
 interface Visit {
@@ -63,11 +66,49 @@ function parseClientsPage(data: unknown): {
   };
 }
 
+function asClient(value: Record<string, unknown>, fallback?: Client): Client {
+  return {
+    _id: String(value._id || fallback?._id || ''),
+    name: typeof value.name === 'string' ? value.name : fallback?.name || '',
+    phone: typeof value.phone === 'string' ? value.phone : fallback?.phone || '',
+    telegram:
+      typeof value.telegram === 'string'
+        ? value.telegram
+        : fallback?.telegram || '',
+    source:
+      typeof value.source === 'string' ? value.source : fallback?.source || '',
+    visits: Array.isArray(value.visits)
+      ? (value.visits as Visit[])
+      : fallback?.visits || [],
+    generalNotes:
+      typeof value.generalNotes === 'string'
+        ? value.generalNotes
+        : fallback?.generalNotes || '',
+    nextAppointment:
+      typeof value.nextAppointment === 'string'
+        ? value.nextAppointment
+        : fallback?.nextAppointment || '',
+    nextAppointmentTime:
+      typeof value.nextAppointmentTime === 'string'
+        ? value.nextAppointmentTime
+        : fallback?.nextAppointmentTime,
+    nextAppointmentService:
+      typeof value.nextAppointmentService === 'string'
+        ? value.nextAppointmentService
+        : fallback?.nextAppointmentService,
+    updatedAt:
+      typeof value.updatedAt === 'string'
+        ? value.updatedAt
+        : fallback?.updatedAt || '',
+  };
+}
+
 export default function ClientsTab() {
   const [clients, setClients] = useState<Client[]>([]);
   const [upcomingSoon, setUpcomingSoon] = useState<Client[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [listLoading, setListLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
@@ -76,14 +117,23 @@ export default function ClientsTab() {
   const [sortBy, setSortBy] = useState<'newest' | 'upcoming'>('newest');
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [appliedSort, setAppliedSort] = useState<'newest' | 'upcoming'>('newest');
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const requestSeqRef = useRef(0);
+  const upcomingSeqRef = useRef(0);
   const loadMoreLockRef = useRef(false);
   const removedIdsRef = useRef(new Set<string>());
   const writeSeqRef = useRef(new Map<string, number>());
+  const searchRef = useRef(search);
+  const sortRef = useRef(sortBy);
   const [pendingChecks, setPendingChecks] = useState<
-    { client: Client; kind: 'write' | 'delete' }[]
+    { client: Client; kind: 'write' | 'delete'; updates?: Partial<Client> }[]
   >([]);
   const [checkingId, setCheckingId] = useState<string | null>(null);
+
+  searchRef.current = search;
+  sortRef.current = sortBy;
 
   const [deleteModal, setDeleteModal] = useState<{
     isOpen: boolean;
@@ -111,6 +161,10 @@ export default function ClientsTab() {
     client: null,
   });
 
+  const selectionReady =
+    appliedSearch === search && appliedSort === sortBy && !loadError;
+  const visibleClients = selectionReady ? clients : [];
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setSearch(searchInput.trim());
@@ -118,16 +172,36 @@ export default function ClientsTab() {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
+  const refreshUpcoming = useCallback(async () => {
+    const seq = ++upcomingSeqRef.current;
+    try {
+      const res = await fetch('/api/clients?limit=1&sort=upcoming');
+      if (seq !== upcomingSeqRef.current) return;
+      if (!res.ok) return;
+      const page = parseClientsPage(await res.json());
+      if (seq !== upcomingSeqRef.current) return;
+      setUpcomingSoon(
+        page.upcoming.filter((client) => !removedIdsRef.current.has(client._id)),
+      );
+      if (typeof page.total === 'number') setTotal(page.total);
+    } catch {
+      /* keep the last known upcoming block */
+    }
+  }, []);
+
   const fetchClients = useCallback(async (opts?: { silent?: boolean }) => {
     const requestId = ++requestSeqRef.current;
+    const requestSearch = search;
+    const requestSort = sortBy;
     setLoadError(null);
     if (!opts?.silent) setLoading(true);
+    else setListLoading(true);
     try {
       const params = new URLSearchParams({
         limit: '30',
-        sort: sortBy,
+        sort: requestSort,
       });
-      if (search) params.set('q', search);
+      if (requestSearch) params.set('q', requestSearch);
       const res = await fetch(`/api/clients?${params.toString()}`);
       if (requestId !== requestSeqRef.current) return;
       if (!res.ok) {
@@ -136,7 +210,18 @@ export default function ClientsTab() {
         return;
       }
       const page = parseClientsPage(await res.json());
-      if (requestId !== requestSeqRef.current) return;
+      if (
+        !selectionStillCurrent({
+          requestId,
+          currentRequestId: requestSeqRef.current,
+          search: requestSearch,
+          currentSearch: searchRef.current,
+          sort: requestSort,
+          currentSort: sortRef.current,
+        })
+      ) {
+        return;
+      }
       setClients(
         page.clients.filter((client) => !removedIdsRef.current.has(client._id)),
       );
@@ -145,6 +230,8 @@ export default function ClientsTab() {
       setNextCursor(page.nextCursor);
       setHasMore(page.hasMore);
       setLoadMoreError(null);
+      setAppliedSearch(requestSearch);
+      setAppliedSort(requestSort);
     } catch {
       if (requestId !== requestSeqRef.current) return;
       setLoadError('Помилка завантаження бази');
@@ -152,23 +239,27 @@ export default function ClientsTab() {
     } finally {
       if (requestId === requestSeqRef.current) {
         setLoading(false);
+        setListLoading(false);
       }
     }
   }, [search, sortBy]);
 
   const loadMoreClients = useCallback(async () => {
     if (!hasMore || !nextCursor || loadMoreLockRef.current) return;
+    if (appliedSearch !== search || appliedSort !== sortBy) return;
     loadMoreLockRef.current = true;
     setLoadingMore(true);
     setLoadMoreError(null);
     const requestId = requestSeqRef.current;
+    const requestSearch = search;
+    const requestSort = sortBy;
     try {
       const params = new URLSearchParams({
         limit: '30',
-        sort: sortBy,
+        sort: requestSort,
         cursor: nextCursor,
       });
-      if (search) params.set('q', search);
+      if (requestSearch) params.set('q', requestSearch);
       const res = await fetch(`/api/clients?${params.toString()}`);
       if (requestId !== requestSeqRef.current) return;
       if (!res.ok) {
@@ -177,7 +268,18 @@ export default function ClientsTab() {
         return;
       }
       const page = parseClientsPage(await res.json());
-      if (requestId !== requestSeqRef.current) return;
+      if (
+        !selectionStillCurrent({
+          requestId,
+          currentRequestId: requestSeqRef.current,
+          search: requestSearch,
+          currentSearch: searchRef.current,
+          sort: requestSort,
+          currentSort: sortRef.current,
+        })
+      ) {
+        return;
+      }
       setClients((prev) =>
         mergeClientsById(prev, page.clients, removedIdsRef.current),
       );
@@ -193,7 +295,7 @@ export default function ClientsTab() {
       loadMoreLockRef.current = false;
       setLoadingMore(false);
     }
-  }, [hasMore, nextCursor, search, sortBy]);
+  }, [appliedSearch, appliedSort, hasMore, nextCursor, search, sortBy]);
 
   const didLoadRef = useRef(false);
   useEffect(() => {
@@ -203,13 +305,27 @@ export default function ClientsTab() {
     didLoadRef.current = true;
   }, [fetchClients]);
 
+  const applyServerClient = useCallback(
+    (serverClient: Client, allowInsert: boolean) => {
+      setClients((prev) => applyReconciledClient(prev, serverClient, allowInsert));
+    },
+    [],
+  );
+
   const syncUnknownClient = useCallback(
-    async (client: Client, kind: 'write' | 'delete') => {
+    async (
+      client: Client,
+      kind: 'write' | 'delete',
+      updates?: Partial<Client>,
+    ) => {
       const seq = (writeSeqRef.current.get(client._id) || 0) + 1;
       writeSeqRef.current.set(client._id, seq);
+      const requestId = requestSeqRef.current;
+      const requestSearch = searchRef.current;
+      const requestSort = sortRef.current;
       setPendingChecks((prev) => {
         const without = prev.filter((item) => item.client._id !== client._id);
-        return [...without, { client, kind }];
+        return [...without, { client, kind, updates }];
       });
       setCheckingId(client._id);
       try {
@@ -223,32 +339,63 @@ export default function ClientsTab() {
           body: parsed.body,
           expectedId: client._id,
         });
+        const selectionCurrent = selectionStillCurrent({
+          requestId,
+          currentRequestId: requestSeqRef.current,
+          search: requestSearch,
+          currentSearch: searchRef.current,
+          sort: requestSort,
+          currentSort: sortRef.current,
+        });
         if (result === 'removed') {
           removedIdsRef.current.add(client._id);
-          setClients((prev) => prev.filter((item) => item._id !== client._id));
+          if (selectionCurrent) {
+            setClients((prev) => prev.filter((item) => item._id !== client._id));
+            setTotal((prev) => Math.max(0, prev - 1));
+          }
+          setUpcomingSoon((prev) =>
+            prev.filter((item) => item._id !== client._id),
+          );
           setPendingChecks((prev) =>
             prev.filter((item) => item.client._id !== client._id),
           );
-          setTotal((prev) => Math.max(0, prev - 1));
+          void refreshUpcoming();
           return;
         }
         if (result === 'present') {
-          const serverClient = readClientFromStateBody(
-            parsed.body,
-            client._id,
-          ) as Client | null;
+          const raw = readClientFromStateBody(parsed.body, client._id);
+          const serverClient = raw ? asClient(raw, client) : null;
           if (serverClient) {
             removedIdsRef.current.delete(client._id);
-            setClients((prev) => {
-              if (prev.some((item) => item._id === client._id)) {
-                return replaceClientById(prev, serverClient);
+            if (selectionCurrent) {
+              applyServerClient(serverClient, false);
+            }
+            if (kind === 'write' && updates) {
+              const persisted = clientUpdatesPersisted(
+                serverClient as unknown as Record<string, unknown>,
+                updates as Record<string, unknown>,
+              );
+              if (!persisted) {
+                toast.error('Зміни не збереглися');
+                setPendingChecks((prev) =>
+                  prev.filter((item) => item.client._id !== client._id),
+                );
+                void refreshUpcoming();
+                return;
               }
-              return [...prev, serverClient];
-            });
+              setNoteDrafts((prev) => {
+                if (!(client._id in prev)) return prev;
+                const next = { ...prev };
+                delete next[client._id];
+                return next;
+              });
+              toast.success('Оновлено!');
+            }
           }
           setPendingChecks((prev) =>
             prev.filter((item) => item.client._id !== client._id),
           );
+          void refreshUpcoming();
           return;
         }
         toast.error('Не вдалося перевірити стан клієнта');
@@ -261,13 +408,20 @@ export default function ClientsTab() {
         }
       }
     },
-    [],
+    [applyServerClient, refreshUpcoming],
   );
 
-  const updateClient = async (id: string, updates: Partial<Client>) => {
-    const current = clients.find((item) => item._id === id);
+  const updateClient = async (
+    id: string,
+    updates: Partial<Client>,
+    previous?: Client,
+  ) => {
+    const current = previous || clients.find((item) => item._id === id);
     const seq = (writeSeqRef.current.get(id) || 0) + 1;
     writeSeqRef.current.set(id, seq);
+    const requestId = requestSeqRef.current;
+    const requestSearch = searchRef.current;
+    const requestSort = sortRef.current;
     try {
       const res = await fetch('/api/clients', {
         method: 'PATCH',
@@ -275,33 +429,63 @@ export default function ClientsTab() {
         body: JSON.stringify({ id, ...updates }),
       });
       if (writeSeqRef.current.get(id) !== seq) return;
-      const outcome = clientWriteOutcomeFromStatus(res.status);
+      const parsed = parseClientStateResponseText(await res.text());
+      if (writeSeqRef.current.get(id) !== seq) return;
+      const outcome = interpretPatchResponse({
+        status: res.status,
+        parseError: parsed.parseError,
+        body: parsed.body,
+        expectedId: id,
+        updates: updates as Record<string, unknown>,
+      });
+      const selectionCurrent = selectionStillCurrent({
+        requestId,
+        currentRequestId: requestSeqRef.current,
+        search: requestSearch,
+        currentSearch: searchRef.current,
+        sort: requestSort,
+        currentSort: sortRef.current,
+      });
       if (outcome === 'saved') {
-        const data = (await res.json().catch(() => null)) as Client | null;
-        if (data && data._id) {
-          setClients((prev) =>
-            replaceClientById(prev, {
-              ...(current || ({} as Client)),
-              ...data,
-              _id: String(data._id),
-            }),
-          );
+        const raw = readPatchClientBody(parsed.body, id);
+        if (raw && selectionCurrent) {
+          applyServerClient(asClient(raw, current), false);
         }
+        setNoteDrafts((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         toast.success('Оновлено!');
+        void refreshUpcoming();
+        return;
+      }
+      if (outcome === 'unknown') {
+        toast.error('Результат збереження невідомий');
+        if (current) await syncUnknownClient(current, 'write', updates);
         return;
       }
       if (outcome === 'removed') {
         removedIdsRef.current.add(id);
-        setClients((prev) => prev.filter((item) => item._id !== id));
+        if (selectionCurrent) {
+          setClients((prev) => prev.filter((item) => item._id !== id));
+        }
+        setUpcomingSoon((prev) => prev.filter((item) => item._id !== id));
         toast.error('Клієнта не знайдено');
+        void refreshUpcoming();
         return;
       }
       toast.error('Помилка оновлення');
-      if (current) void fetchClients();
+      if (current && selectionCurrent) {
+        applyServerClient(current, false);
+      }
+      void refreshUpcoming();
     } catch {
+      if (writeSeqRef.current.get(id) !== seq) return;
       clientWriteOutcomeFromNetwork();
       toast.error('Результат збереження невідомий');
-      if (current) await syncUnknownClient(current, 'write');
+      if (current) await syncUnknownClient(current, 'write', updates);
     }
   };
 
@@ -311,27 +495,42 @@ export default function ClientsTab() {
     const current = clients.find((item) => item._id === clientId);
     const seq = (writeSeqRef.current.get(clientId) || 0) + 1;
     writeSeqRef.current.set(clientId, seq);
+    const requestId = requestSeqRef.current;
+    const requestSearch = searchRef.current;
+    const requestSort = sortRef.current;
     removedIdsRef.current.add(clientId);
     setClients((prev) => prev.filter((item) => item._id !== clientId));
+    setUpcomingSoon((prev) => prev.filter((item) => item._id !== clientId));
     try {
       const res = await fetch(`/api/clients?id=${clientId}`, {
         method: 'DELETE',
       });
       if (writeSeqRef.current.get(clientId) !== seq) return;
       const outcome = clientDeleteOutcomeFromStatus(res.status);
+      const selectionCurrent = selectionStillCurrent({
+        requestId,
+        currentRequestId: requestSeqRef.current,
+        search: requestSearch,
+        currentSearch: searchRef.current,
+        sort: requestSort,
+        currentSort: sortRef.current,
+      });
       if (outcome === 'removed') {
         toast.success('Клієнта видалено');
         setTotal((prev) => Math.max(0, prev - 1));
+        void refreshUpcoming();
         return;
       }
       removedIdsRef.current.delete(clientId);
-      if (current) {
+      if (current && selectionCurrent) {
         setClients((prev) =>
           prev.some((item) => item._id === clientId) ? prev : [...prev, current],
         );
       }
       toast.error('Помилка при видаленні');
+      void refreshUpcoming();
     } catch {
+      if (writeSeqRef.current.get(clientId) !== seq) return;
       clientWriteOutcomeFromNetwork();
       toast.error('Результат видалення невідомий');
       if (current) await syncUnknownClient(current, 'delete');
@@ -342,26 +541,20 @@ export default function ClientsTab() {
 
   const handleSaveVisit = (visitData: Visit) => {
     if (!visitModal.client) return;
-
-    const updatedClients = clients.map((c) =>
-      c._id === visitModal.client!._id
-        ? { ...c, visits: [...c.visits, visitData] }
-        : c,
+    const previous = visitModal.client;
+    const visits = [...previous.visits, visitData];
+    setClients((prev) =>
+      prev.map((c) => (c._id === previous._id ? { ...c, visits } : c)),
     );
-    setClients(updatedClients);
-
-    updateClient(visitModal.client._id, {
-      visits: [...visitModal.client.visits, visitData],
-    });
+    void updateClient(previous._id, { visits }, previous);
   };
 
   const handleSaveAppointment = (date: string, time: string) => {
     if (!appointmentModal.client) return;
-    const clientId = appointmentModal.client._id;
-
+    const previous = appointmentModal.client;
     setClients((prev) =>
       prev.map((c) =>
-        c._id === clientId
+        c._id === previous._id
           ? {
               ...c,
               nextAppointment: date,
@@ -370,12 +563,14 @@ export default function ClientsTab() {
           : c,
       ),
     );
-
-    updateClient(clientId, {
-      nextAppointment: date,
-      nextAppointmentTime: time,
-    });
-
+    void updateClient(
+      previous._id,
+      {
+        nextAppointment: date,
+        nextAppointmentTime: time,
+      },
+      previous,
+    );
     setAppointmentModal({ isOpen: false, client: null });
   };
 
@@ -386,7 +581,7 @@ export default function ClientsTab() {
       </div>
     );
 
-  if (loadError && clients.length === 0) {
+  if (loadError && clients.length === 0 && !search && appliedSearch === '') {
     return (
       <div className="space-y-4">
         <Toaster position="top-right" />
@@ -479,7 +674,7 @@ export default function ClientsTab() {
               type="button"
               onClick={() => {
                 for (const item of pendingChecks) {
-                  void syncUnknownClient(item.client, item.kind);
+                  void syncUnknownClient(item.client, item.kind, item.updates);
                 }
               }}
               disabled={Boolean(checkingId)}
@@ -512,15 +707,30 @@ export default function ClientsTab() {
         )}
       </div>
 
-      {clients.length === 0 && pendingChecks.length === 0 ? (
+      {loadError ? (
+        <div className="py-10 text-center">
+          <p className="text-red-600 font-medium mb-4">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              void fetchClients({ silent: true });
+            }}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#c49f2d] text-white shadow-md"
+          >
+            Повторити завантаження
+          </button>
+        </div>
+      ) : listLoading || !selectionReady ? (
+        <p className="text-gray-500 italic">Завантаження бази...</p>
+      ) : visibleClients.length === 0 && pendingChecks.length === 0 ? (
         <p className="text-gray-500 italic">
           {search
             ? 'Нікого не знайдено за цим запитом.'
             : 'База клієнтів поки порожня.'}
         </p>
-      ) : clients.length === 0 ? null : (
+      ) : visibleClients.length === 0 ? null : (
         <div className="grid gap-4">
-          {clients.map((client) => (
+          {visibleClients.map((client) => (
             <div
               key={client._id}
               className="p-5 border rounded-2xl bg-white shadow-sm border-gray-100 relative"
@@ -589,12 +799,18 @@ export default function ClientsTab() {
                   className="w-full p-2 text-sm bg-white border border-gray-200 focus:border-purple-300 rounded-lg transition-all outline-none resize-y"
                   placeholder="Особливості шкіри, алергії, побажання..."
                   rows={2}
-                  defaultValue={client.generalNotes || ''}
+                  value={noteDrafts[client._id] ?? (client.generalNotes || '')}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setNoteDrafts((prev) => ({ ...prev, [client._id]: value }));
+                  }}
                   onBlur={(e) => {
                     if (e.target.value !== (client.generalNotes || '')) {
-                      updateClient(client._id, {
-                        generalNotes: e.target.value,
-                      });
+                      void updateClient(
+                        client._id,
+                        { generalNotes: e.target.value },
+                        client,
+                      );
                     }
                   }}
                 />
@@ -670,7 +886,7 @@ export default function ClientsTab() {
         </div>
       ) : null}
 
-      {hasMore && !loadMoreError ? (
+      {hasMore && !loadMoreError && selectionReady ? (
         <div className="pt-2 text-center">
           <button
             type="button"

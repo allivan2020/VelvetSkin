@@ -53,13 +53,44 @@ export function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export function phoneSearchDigits(value: string): string {
+  return value.replace(/\D/g, '');
+}
+
+/** Phone queries may contain digits and common phone punctuation only. */
+export function isPhoneSearchQuery(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('@')) return false;
+  if (!/^\+?[\d\s\-().]+$/.test(trimmed)) return false;
+  return phoneSearchDigits(trimmed).length > 0;
+}
+
+export function phoneFlexibleRegex(digits: string): string {
+  return digits
+    .split('')
+    .map((digit) => escapeRegex(digit))
+    .join('[\\s\\-().]*');
+}
+
 export function clientsSearchFilter(q: string): Record<string, unknown> {
   if (!q) return {};
   const pattern = escapeRegex(q);
   const rx = { $regex: pattern, $options: 'i' };
-  return {
-    $or: [{ name: rx }, { phone: rx }, { telegram: rx }, { source: rx }],
-  };
+  const phoneQuery = isPhoneSearchQuery(q);
+  const telegramQuery = q.trim().startsWith('@');
+  const clauses: Record<string, unknown>[] = [{ name: rx }, { source: rx }];
+  if (!telegramQuery) {
+    clauses.push({ phone: rx });
+  }
+  if (!phoneQuery) {
+    clauses.push({ telegram: rx });
+  }
+  if (phoneQuery) {
+    clauses.push({
+      phone: { $regex: phoneFlexibleRegex(phoneSearchDigits(q)) },
+    });
+  }
+  return { $or: clauses };
 }
 
 export function appointmentTimeOrDefault(value: unknown): string {

@@ -18,7 +18,8 @@
     "test:vs051b": "tsx scripts/vs051b-reviews-carousel.test.ts",
     "test:vs051b-handlers": "tsx scripts/vs051b-reviews-handlers.test.ts",
     "test:vs052a": "tsx scripts/vs052a-leads-pagination.test.ts",
-    "test:vs052b": "tsx scripts/vs052b-clients-pagination.test.ts"
+    "test:vs052b": "tsx scripts/vs052b-clients-pagination.test.ts",
+    "test:vs052b-handlers": "tsx scripts/vs052b-clients-handlers.test.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

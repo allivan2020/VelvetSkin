@@ -10,11 +10,14 @@ import {
   decodeClientsCursor,
   encodeClientsCursor,
   escapeRegex,
+  isPhoneSearchQuery,
   parseClientsLimit,
   parseClientsSearch,
   parseClientsSort,
 } from '../src/lib/clients-pagination';
 import {
+  clientUpdatesPersisted,
+  interpretPatchResponse,
   mergeClientsById,
   parseClientStateResponseText,
   reconcileUnknownClientCheck,
@@ -420,6 +423,52 @@ async function main() {
       new Set(),
     );
     assert(merged.length === 2, 'merge skips duplicates');
+    assert(
+      interpretPatchResponse({
+        status: 200,
+        parseError: true,
+        expectedId: client._id,
+        updates: { generalNotes: 'x' },
+      }) === 'unknown',
+      'truncated PATCH is unknown',
+    );
+    assert(
+      interpretPatchResponse({
+        status: 200,
+        parseError: false,
+        body: {},
+        expectedId: client._id,
+        updates: { generalNotes: 'x' },
+      }) === 'unknown',
+      'empty PATCH body is unknown',
+    );
+    assert(
+      interpretPatchResponse({
+        status: 200,
+        parseError: false,
+        body: { _id: 'aaaaaaaaaaaaaaaaaaaaaaaa', generalNotes: 'x' },
+        expectedId: client._id,
+        updates: { generalNotes: 'x' },
+      }) === 'unknown',
+      'foreign PATCH id is unknown',
+    );
+    assert(
+      interpretPatchResponse({
+        status: 200,
+        parseError: false,
+        body: { _id: client._id, generalNotes: 'saved' },
+        expectedId: client._id,
+        updates: { generalNotes: 'saved' },
+      }) === 'saved',
+      'matching PATCH body is saved',
+    );
+    assert(
+      !clientUpdatesPersisted(
+        { generalNotes: 'old' },
+        { generalNotes: 'new' },
+      ),
+      'unsaved notes are not persisted',
+    );
   });
 
   await run('PATCH and DELETE still work after paging', async () => {
@@ -678,6 +727,68 @@ async function main() {
     const body = (await week.json()) as { appointments: ClientRow[] };
     assert(body.appointments.some((c) => c.name === 'Грудень'), 'december kept');
     assert(body.appointments.some((c) => c.name === 'Січень'), 'january kept');
+  });
+
+  await run('formatted phone search ignores spaces brackets and hyphens', async () => {
+    await col.deleteMany({});
+    await insertClients(col, 3);
+    await col.insertMany([
+      clientDoc(90, {
+        name: 'Формат телефону',
+        phone: '+380 (67) 123-45-67',
+        telegram: '',
+        source: 'Сайт',
+      }),
+      clientDoc(91, {
+        name: 'Telegram digits',
+        phone: '+380509999991',
+        telegram: '@380671234567',
+        source: 'Сайт',
+      }),
+    ]);
+    assert(isPhoneSearchQuery('380671234567'), 'digit query is phone');
+    assert(!isPhoneSearchQuery('@380671234567'), 'telegram query is not phone');
+    assert(
+      !isPhoneSearchQuery('call 380671234567'),
+      'arbitrary text is not phone',
+    );
+    const digits = await readPage(GET, `?q=${encodeURIComponent('380671234567')}`);
+    assert(
+      digits.body.clients.some((c) => c.phone === '+380 (67) 123-45-67'),
+      'digit search finds formatted phone',
+    );
+    assert(
+      !digits.body.clients.some((c) => c.telegram === '@380671234567'),
+      'digit search does not mix telegram username',
+    );
+    const punctuated = await readPage(
+      GET,
+      `?q=${encodeURIComponent('+380 (67) 123-45-67')}`,
+    );
+    assert(
+      punctuated.body.clients.some((c) => c.name === 'Формат телефону'),
+      'punctuated search finds formatted phone',
+    );
+    const telegram = await readPage(
+      GET,
+      `?q=${encodeURIComponent('@380671234567')}`,
+    );
+    assert(
+      telegram.body.clients.some((c) => c.telegram === '@380671234567'),
+      'telegram search still works',
+    );
+    const text = await readPage(
+      GET,
+      `?q=${encodeURIComponent('call 380671234567')}`,
+    );
+    assert(
+      !text.body.clients.some((c) => c.phone === '+380 (67) 123-45-67'),
+      'does not extract phone from arbitrary text',
+    );
+    const byName = await readPage(GET, `?q=${encodeURIComponent('Формат')}`);
+    assert(byName.body.clients.some((c) => c.name === 'Формат телефону'), 'name');
+    const bySource = await readPage(GET, `?q=${encodeURIComponent('сайт')}`);
+    assert(bySource.body.clients.some((c) => c.source === 'Сайт'), 'source');
   });
 
   await run('retry after Mongo recovery loads clients again', async () => {
