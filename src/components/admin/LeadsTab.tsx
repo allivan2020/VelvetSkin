@@ -11,6 +11,7 @@ import {
   leadDeleteOutcomeFromNetwork,
   leadDeleteOutcomeFromStatus,
   parseLeadCreatedAt,
+  parseLeadStateResponseText,
   reconcileUnknownDeleteCheck,
   restoreLeadAtIndex,
 } from '@/lib/leads-list-state';
@@ -398,18 +399,24 @@ export default function LeadsTab() {
       try {
         const res = await fetch(`/api/admin/leads?id=${lead._id}`);
         if (deleteCheckSeqRef.current.get(lead._id) !== seq) return;
-        const data = (await res.json().catch(() => ({}))) as {
-          lead?: Lead;
-          open?: boolean;
-        };
+        const parsed = parseLeadStateResponseText(await res.text());
         if (deleteCheckSeqRef.current.get(lead._id) !== seq) return;
         const result = reconcileUnknownDeleteCheck({
           status: res.status,
-          open: data.open,
+          parseError: parsed.parseError,
+          body: parsed.body,
+          expectedId: lead._id,
         });
-        if (result === 'restore' && data.lead) {
+        const restoredLead =
+          parsed.body &&
+          typeof parsed.body === 'object' &&
+          !Array.isArray(parsed.body) &&
+          'lead' in parsed.body
+            ? ((parsed.body as { lead?: Lead }).lead as Lead | undefined)
+            : undefined;
+        if (result === 'restore' && restoredLead) {
           removedIdsRef.current.delete(lead._id);
-          setLeads((prev) => restoreLeadAtIndex(prev, data.lead as Lead, index));
+          setLeads((prev) => restoreLeadAtIndex(prev, restoredLead, index));
           setPendingDeleteChecks((prev) =>
             prev.filter((item) => item.lead._id !== lead._id),
           );

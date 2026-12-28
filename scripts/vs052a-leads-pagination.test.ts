@@ -16,6 +16,7 @@ import {
   leadDeleteOutcomeFromNetwork,
   leadDeleteOutcomeFromStatus,
   parseLeadCreatedAt,
+  parseLeadStateResponseText,
   reconcileUnknownDeleteCheck,
   restoreLeadAtIndex,
 } from '../src/lib/leads-list-state';
@@ -402,7 +403,10 @@ async function main() {
       'stale response cannot revive a processed lead',
     );
     assert(
-      reconcileUnknownDeleteCheck({ networkError: true }) === 'pending',
+      reconcileUnknownDeleteCheck({
+        networkError: true,
+        expectedId: 'A',
+      }) === 'pending',
       'failed check stays pending',
     );
   });
@@ -614,7 +618,8 @@ async function main() {
     const state = await readLeadState(lead._id);
     const result = reconcileUnknownDeleteCheck({
       status: state.status,
-      open: state.body.open,
+      body: state.body,
+      expectedId: lead._id,
     });
     assert(result === 'restore', 'still open after failed DELETE');
     const synced = applyUnknownDeleteSync(crmAfterDrop, lead, 0, result);
@@ -634,7 +639,10 @@ async function main() {
     );
     assert(deleted.status === 200, 'delete succeeded');
     const state = await readLeadState(lead._id);
-    const result = reconcileUnknownDeleteCheck({ status: state.status });
+    const result = reconcileUnknownDeleteCheck({
+      status: state.status,
+      expectedId: lead._id,
+    });
     assert(result === 'removed', 'deleted lead stays gone');
     const synced = applyUnknownDeleteSync([], lead, 0, result);
     assert(synced.length === 0, 'CRM stays empty');
@@ -645,14 +653,18 @@ async function main() {
     await insertOpen(col, 1);
     const first = await readPage(GET, '?limit=30');
     const lead = first.body.leads[0];
-    const pending = reconcileUnknownDeleteCheck({ status: 503 });
+    const pending = reconcileUnknownDeleteCheck({
+      status: 503,
+      expectedId: lead._id,
+    });
     assert(pending === 'pending', '503 check stays pending');
     const stillHidden = applyUnknownDeleteSync([], lead, 0, pending);
     assert(stillHidden.length === 0, 'pending check does not restore blindly');
     const recovered = await readLeadState(lead._id);
     const result = reconcileUnknownDeleteCheck({
       status: recovered.status,
-      open: recovered.body.open,
+      body: recovered.body,
+      expectedId: lead._id,
     });
     const synced = applyUnknownDeleteSync(stillHidden, lead, 0, result);
     assert(result === 'restore', 'retry sees open lead');
@@ -681,7 +693,8 @@ async function main() {
     assert(
       reconcileUnknownDeleteCheck({
         status: acceptedState.status,
-        open: acceptedState.body.open,
+        body: acceptedState.body,
+        expectedId: accepted._id,
       }) === 'removed',
       'accepted elsewhere stays gone',
     );
@@ -693,7 +706,10 @@ async function main() {
     assert(deleteRes.status === 200, 'deleted elsewhere');
     const deletedState = await readLeadState(deleted._id);
     assert(
-      reconcileUnknownDeleteCheck({ status: deletedState.status }) === 'removed',
+      reconcileUnknownDeleteCheck({
+        status: deletedState.status,
+        expectedId: deleted._id,
+      }) === 'removed',
       'deleted elsewhere stays gone',
     );
   });
@@ -709,6 +725,101 @@ async function main() {
     assert(restored.length === 75, 'no duplicate on restore');
     const again = restoreLeadAtIndex(restored, lead, 60);
     assert(again.length === 75, 'second restore stays unique');
+  });
+
+  await run('R2 malformed lead-state responses stay pending', () => {
+    const expectedId = '64b0f0f0f0f0f0f0f0f0f0f0';
+    const truncated = parseLeadStateResponseText('{"lead":{"_id":"64b0f0f0f0f0f0f0f0f0f0f0"},"open":');
+    assert(truncated.parseError, 'truncated JSON is a parse error');
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        parseError: truncated.parseError,
+        expectedId,
+      }) === 'pending',
+      'truncated JSON stays pending',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: {},
+        expectedId,
+      }) === 'pending',
+      'empty object stays pending',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: { open: null, lead: { _id: expectedId } },
+        expectedId,
+      }) === 'pending',
+      'open null stays pending',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: { open: 'false', lead: { _id: expectedId } },
+        expectedId,
+      }) === 'pending',
+      'open string stays pending',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: { open: true },
+        expectedId,
+      }) === 'pending',
+      'open true without lead stays pending',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: { open: true, lead: { _id: '64b0f0f0f0f0f0f0f0f0f0f1' } },
+        expectedId,
+      }) === 'pending',
+      'foreign id stays pending',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: { open: false, lead: { _id: expectedId } },
+        expectedId,
+      }) === 'removed',
+      'explicit open false is removed',
+    );
+    assert(
+      reconcileUnknownDeleteCheck({
+        status: 200,
+        body: { open: true, lead: { _id: expectedId } },
+        expectedId,
+      }) === 'restore',
+      'valid open lead restores',
+    );
+  });
+
+  await run('R2 retry after a malformed check restores the still-open lead', async () => {
+    await col.deleteMany({});
+    await insertOpen(col, 1);
+    const first = await readPage(GET, '?limit=30');
+    const lead = first.body.leads[0];
+    const pending = reconcileUnknownDeleteCheck({
+      status: 200,
+      parseError: true,
+      expectedId: lead._id,
+    });
+    assert(pending === 'pending', 'malformed check stays pending');
+    const hidden = applyUnknownDeleteSync([], lead, 0, pending);
+    assert(hidden.length === 0, 'malformed check does not restore blindly');
+    const recovered = await readLeadState(lead._id);
+    const result = reconcileUnknownDeleteCheck({
+      status: recovered.status,
+      body: recovered.body,
+      expectedId: lead._id,
+    });
+    const synced = applyUnknownDeleteSync(hidden, lead, 0, result);
+    assert(result === 'restore', 'retry sees open lead');
+    assert(synced.length === 1, 'retry restores lead');
+    assert(synced[0]?._id === lead._id, 'retry restores the same lead');
   });
 
   await run('unavailable Mongo returns 503', async () => {

@@ -45,15 +45,42 @@ export function isOpenAdminLeadStatus(status: unknown): boolean {
 
 export type LeadStateCheckResult = 'restore' | 'removed' | 'pending';
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readLeadId(lead: unknown): string | null {
+  if (!isRecord(lead) || typeof lead._id !== 'string' || !lead._id) return null;
+  return lead._id;
+}
+
+export function parseLeadStateResponseText(text: string): {
+  parseError: boolean;
+  body?: unknown;
+} {
+  try {
+    return { parseError: false, body: JSON.parse(text) as unknown };
+  } catch {
+    return { parseError: true };
+  }
+}
+
 export function reconcileUnknownDeleteCheck(input: {
   status?: number;
-  open?: boolean;
   networkError?: boolean;
+  parseError?: boolean;
+  body?: unknown;
+  expectedId: string;
 }): LeadStateCheckResult {
   if (input.networkError) return 'pending';
   if (input.status === 404) return 'removed';
-  if (input.status === 200) return input.open ? 'restore' : 'removed';
-  return 'pending';
+  if (input.parseError) return 'pending';
+  if (input.status !== 200) return 'pending';
+  if (!isRecord(input.body)) return 'pending';
+  if (input.body.open !== true && input.body.open !== false) return 'pending';
+  const leadId = readLeadId(input.body.lead);
+  if (!leadId || leadId !== input.expectedId) return 'pending';
+  return input.body.open ? 'restore' : 'removed';
 }
 
 export function applyUnknownDeleteSync<T extends { _id: string }>(
