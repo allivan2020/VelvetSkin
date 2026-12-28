@@ -550,14 +550,21 @@ async function main() {
       text: 'Добре',
     });
 
-    const clientsRes = await clientsGET();
-    const clients = (await clientsRes.json()) as Array<{
-      _id: string;
-      name: string;
-      visits?: unknown;
-      telegram?: unknown;
-      source?: unknown;
-    }>;
+    const clientsRes = await clientsGET(
+      new Request('http://localhost/api/admin/clients?limit=100'),
+    );
+    const clientsPayload = (await clientsRes.json()) as {
+      clients?: Array<{
+        _id: string;
+        name: string;
+        visits?: unknown;
+        telegram?: unknown;
+        source?: unknown;
+      }>;
+    };
+    const clients = Array.isArray(clientsPayload.clients)
+      ? clientsPayload.clients
+      : [];
     assert(clientsRes.status === 200, `clients GET ${clientsRes.status}`);
     const legacy = clients.find((client) => client.name === 'Legacy Client');
     const nullVisits = clients.find((client) => client.name === 'Null Visits');

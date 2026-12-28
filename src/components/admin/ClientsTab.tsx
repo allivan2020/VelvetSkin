@@ -1,11 +1,21 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import toast, { Toaster } from 'react-hot-toast';
 import ConfirmModal from './ConfirmModal';
 import AddVisitModal from './AddVisitModal';
 import NextAppointmentModal from './NextAppointmentModal';
-import { formatSlotUk, slotKey } from '@/lib/appointments';
+import { formatSlotUk } from '@/lib/appointments';
+import {
+  clientDeleteOutcomeFromStatus,
+  clientWriteOutcomeFromNetwork,
+  clientWriteOutcomeFromStatus,
+  mergeClientsById,
+  parseClientStateResponseText,
+  readClientFromStateBody,
+  reconcileUnknownClientCheck,
+  replaceClientById,
+} from '@/lib/clients-list-state';
 
 interface Visit {
   date: string;
@@ -28,13 +38,53 @@ interface Client {
   updatedAt: string;
 }
 
+type ClientsPageResponse = {
+  clients?: Client[];
+  nextCursor?: string | null;
+  hasMore?: boolean;
+  total?: number;
+  upcoming?: Client[];
+};
+
+function parseClientsPage(data: unknown): {
+  clients: Client[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  total: number;
+  upcoming: Client[];
+} {
+  const page = (data || {}) as ClientsPageResponse;
+  return {
+    clients: Array.isArray(page.clients) ? page.clients : [],
+    nextCursor: page.nextCursor || null,
+    hasMore: Boolean(page.hasMore && page.nextCursor),
+    total: typeof page.total === 'number' ? page.total : 0,
+    upcoming: Array.isArray(page.upcoming) ? page.upcoming : [],
+  };
+}
+
 export default function ClientsTab() {
   const [clients, setClients] = useState<Client[]>([]);
+  const [upcomingSoon, setUpcomingSoon] = useState<Client[]>([]);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<'newest' | 'upcoming'>('newest');
+  const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
+  const requestSeqRef = useRef(0);
+  const loadMoreLockRef = useRef(false);
+  const removedIdsRef = useRef(new Set<string>());
+  const writeSeqRef = useRef(new Map<string, number>());
+  const [pendingChecks, setPendingChecks] = useState<
+    { client: Client; kind: 'write' | 'delete' }[]
+  >([]);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
 
-  // Стейт для модалок
   const [deleteModal, setDeleteModal] = useState<{
     isOpen: boolean;
     clientId: string | null;
@@ -53,7 +103,6 @@ export default function ClientsTab() {
     client: null,
   });
 
-  // 👈 Стейт для нової модалки запису
   const [appointmentModal, setAppointmentModal] = useState<{
     isOpen: boolean;
     client: Client | null;
@@ -62,62 +111,230 @@ export default function ClientsTab() {
     client: null,
   });
 
-  const fetchClients = useCallback(async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSearch(searchInput.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const fetchClients = useCallback(async (opts?: { silent?: boolean }) => {
+    const requestId = ++requestSeqRef.current;
+    setLoadError(null);
+    if (!opts?.silent) setLoading(true);
     try {
-      const res = await fetch('/api/clients');
-      if (res.ok) {
-        const data = await res.json();
-        setClients(data);
+      const params = new URLSearchParams({
+        limit: '30',
+        sort: sortBy,
+      });
+      if (search) params.set('q', search);
+      const res = await fetch(`/api/clients?${params.toString()}`);
+      if (requestId !== requestSeqRef.current) return;
+      if (!res.ok) {
+        setLoadError('Помилка завантаження бази');
+        toast.error('Помилка завантаження бази');
+        return;
       }
-    } catch (err) {
-      console.error('Помилка:', err);
+      const page = parseClientsPage(await res.json());
+      if (requestId !== requestSeqRef.current) return;
+      setClients(
+        page.clients.filter((client) => !removedIdsRef.current.has(client._id)),
+      );
+      setTotal(page.total);
+      setUpcomingSoon(page.upcoming);
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+      setLoadMoreError(null);
+    } catch {
+      if (requestId !== requestSeqRef.current) return;
+      setLoadError('Помилка завантаження бази');
       toast.error('Помилка завантаження бази');
     } finally {
-      setLoading(false);
+      if (requestId === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [search, sortBy]);
 
+  const loadMoreClients = useCallback(async () => {
+    if (!hasMore || !nextCursor || loadMoreLockRef.current) return;
+    loadMoreLockRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    const requestId = requestSeqRef.current;
+    try {
+      const params = new URLSearchParams({
+        limit: '30',
+        sort: sortBy,
+        cursor: nextCursor,
+      });
+      if (search) params.set('q', search);
+      const res = await fetch(`/api/clients?${params.toString()}`);
+      if (requestId !== requestSeqRef.current) return;
+      if (!res.ok) {
+        setLoadMoreError('Не вдалося завантажити ще клієнтів');
+        toast.error('Не вдалося завантажити ще клієнтів');
+        return;
+      }
+      const page = parseClientsPage(await res.json());
+      if (requestId !== requestSeqRef.current) return;
+      setClients((prev) =>
+        mergeClientsById(prev, page.clients, removedIdsRef.current),
+      );
+      setTotal(page.total);
+      setUpcomingSoon(page.upcoming);
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } catch {
+      if (requestId !== requestSeqRef.current) return;
+      setLoadMoreError('Не вдалося завантажити ще клієнтів');
+      toast.error('Не вдалося завантажити ще клієнтів');
+    } finally {
+      loadMoreLockRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [hasMore, nextCursor, search, sortBy]);
+
+  const didLoadRef = useRef(false);
   useEffect(() => {
-    const loadData = async () => {
-      await fetchClients();
-    };
-    loadData();
+    setNextCursor(null);
+    setHasMore(false);
+    void fetchClients({ silent: didLoadRef.current });
+    didLoadRef.current = true;
   }, [fetchClients]);
 
+  const syncUnknownClient = useCallback(
+    async (client: Client, kind: 'write' | 'delete') => {
+      const seq = (writeSeqRef.current.get(client._id) || 0) + 1;
+      writeSeqRef.current.set(client._id, seq);
+      setPendingChecks((prev) => {
+        const without = prev.filter((item) => item.client._id !== client._id);
+        return [...without, { client, kind }];
+      });
+      setCheckingId(client._id);
+      try {
+        const res = await fetch(`/api/clients?id=${client._id}`);
+        if (writeSeqRef.current.get(client._id) !== seq) return;
+        const parsed = parseClientStateResponseText(await res.text());
+        if (writeSeqRef.current.get(client._id) !== seq) return;
+        const result = reconcileUnknownClientCheck({
+          status: res.status,
+          parseError: parsed.parseError,
+          body: parsed.body,
+          expectedId: client._id,
+        });
+        if (result === 'removed') {
+          removedIdsRef.current.add(client._id);
+          setClients((prev) => prev.filter((item) => item._id !== client._id));
+          setPendingChecks((prev) =>
+            prev.filter((item) => item.client._id !== client._id),
+          );
+          setTotal((prev) => Math.max(0, prev - 1));
+          return;
+        }
+        if (result === 'present') {
+          const serverClient = readClientFromStateBody(
+            parsed.body,
+            client._id,
+          ) as Client | null;
+          if (serverClient) {
+            removedIdsRef.current.delete(client._id);
+            setClients((prev) => {
+              if (prev.some((item) => item._id === client._id)) {
+                return replaceClientById(prev, serverClient);
+              }
+              return [...prev, serverClient];
+            });
+          }
+          setPendingChecks((prev) =>
+            prev.filter((item) => item.client._id !== client._id),
+          );
+          return;
+        }
+        toast.error('Не вдалося перевірити стан клієнта');
+      } catch {
+        if (writeSeqRef.current.get(client._id) !== seq) return;
+        toast.error('Не вдалося перевірити стан клієнта');
+      } finally {
+        if (writeSeqRef.current.get(client._id) === seq) {
+          setCheckingId((current) => (current === client._id ? null : current));
+        }
+      }
+    },
+    [],
+  );
+
   const updateClient = async (id: string, updates: Partial<Client>) => {
+    const current = clients.find((item) => item._id === id);
+    const seq = (writeSeqRef.current.get(id) || 0) + 1;
+    writeSeqRef.current.set(id, seq);
     try {
       const res = await fetch('/api/clients', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, ...updates }),
       });
-      if (res.ok) {
-        // Миттєво не перезапитуємо всю базу, UI вже оновлено (Optimistic UI)
+      if (writeSeqRef.current.get(id) !== seq) return;
+      const outcome = clientWriteOutcomeFromStatus(res.status);
+      if (outcome === 'saved') {
+        const data = (await res.json().catch(() => null)) as Client | null;
+        if (data && data._id) {
+          setClients((prev) =>
+            replaceClientById(prev, {
+              ...(current || ({} as Client)),
+              ...data,
+              _id: String(data._id),
+            }),
+          );
+        }
         toast.success('Оновлено!');
-      } else {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(data.error || 'Помилка оновлення');
+        return;
       }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Помилка оновлення');
-      fetchClients(); // Відкат у разі помилки
+      if (outcome === 'removed') {
+        removedIdsRef.current.add(id);
+        setClients((prev) => prev.filter((item) => item._id !== id));
+        toast.error('Клієнта не знайдено');
+        return;
+      }
+      toast.error('Помилка оновлення');
+      if (current) void fetchClients();
+    } catch {
+      clientWriteOutcomeFromNetwork();
+      toast.error('Результат збереження невідомий');
+      if (current) await syncUnknownClient(current, 'write');
     }
   };
 
   const confirmDeleteClient = async () => {
     if (!deleteModal.clientId) return;
+    const clientId = deleteModal.clientId;
+    const current = clients.find((item) => item._id === clientId);
+    const seq = (writeSeqRef.current.get(clientId) || 0) + 1;
+    writeSeqRef.current.set(clientId, seq);
+    removedIdsRef.current.add(clientId);
+    setClients((prev) => prev.filter((item) => item._id !== clientId));
     try {
-      const res = await fetch(`/api/clients?id=${deleteModal.clientId}`, {
+      const res = await fetch(`/api/clients?id=${clientId}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (writeSeqRef.current.get(clientId) !== seq) return;
+      const outcome = clientDeleteOutcomeFromStatus(res.status);
+      if (outcome === 'removed') {
         toast.success('Клієнта видалено');
-        fetchClients();
-      } else {
-        throw new Error('Помилка');
+        setTotal((prev) => Math.max(0, prev - 1));
+        return;
       }
-    } catch {
+      removedIdsRef.current.delete(clientId);
+      if (current) {
+        setClients((prev) =>
+          prev.some((item) => item._id === clientId) ? prev : [...prev, current],
+        );
+      }
       toast.error('Помилка при видаленні');
+    } catch {
+      clientWriteOutcomeFromNetwork();
+      toast.error('Результат видалення невідомий');
+      if (current) await syncUnknownClient(current, 'delete');
     } finally {
       setDeleteModal({ isOpen: false, clientId: null, clientName: '' });
     }
@@ -162,46 +379,34 @@ export default function ClientsTab() {
     setAppointmentModal({ isOpen: false, client: null });
   };
 
-  const displayedClients = [...clients]
-    .filter((client) => {
-      const q = search.trim().toLowerCase();
-      if (!q) return true;
-      return (
-        client.name.toLowerCase().includes(q) ||
-        client.phone.toLowerCase().includes(q) ||
-        (client.telegram || '').toLowerCase().includes(q) ||
-        (client.source || '').toLowerCase().includes(q)
-      );
-    })
-    .sort((a, b) => {
-      if (sortBy === 'upcoming') {
-        if (!a.nextAppointment) return 1;
-        if (!b.nextAppointment) return -1;
-        return slotKey(
-          a.nextAppointment,
-          a.nextAppointmentTime || '10:00',
-        ).localeCompare(
-          slotKey(b.nextAppointment, b.nextAppointmentTime || '10:00'),
-        );
-      }
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-    });
-
-  const upcomingSoon = clients
-    .filter((c) => c.nextAppointment)
-    .sort((a, b) =>
-      slotKey(a.nextAppointment, a.nextAppointmentTime || '10:00').localeCompare(
-        slotKey(b.nextAppointment, b.nextAppointmentTime || '10:00'),
-      ),
-    )
-    .slice(0, 5);
-
   if (loading)
     return (
       <div className="p-4 text-gray-500 animate-pulse">
         Завантаження бази...
       </div>
     );
+
+  if (loadError && clients.length === 0) {
+    return (
+      <div className="space-y-4">
+        <Toaster position="top-right" />
+        <h2 className="text-xl font-bold text-gray-800">База клієнтів</h2>
+        <div className="py-10 text-center">
+          <p className="text-red-600 font-medium mb-4">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void fetchClients();
+            }}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#c49f2d] text-white shadow-md"
+          >
+            Повторити завантаження
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -223,7 +428,6 @@ export default function ClientsTab() {
         onSave={handleSaveVisit}
       />
 
-      {/* 👈 Підключаємо нову модалку */}
       <NextAppointmentModal
         isOpen={appointmentModal.isOpen}
         client={appointmentModal.client}
@@ -234,7 +438,7 @@ export default function ClientsTab() {
       <div className="flex flex-col gap-4">
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
           <h2 className="text-xl font-bold text-gray-800">
-            База клієнтів ({clients.length})
+            База клієнтів ({total})
           </h2>
 
           <div className="bg-[#f3efe8] p-1 rounded-xl inline-flex text-sm">
@@ -259,12 +463,32 @@ export default function ClientsTab() {
           <span className="sr-only">Пошук клієнта</span>
           <input
             type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
             placeholder="Пошук за імʼям, телефоном, Telegram..."
             className="w-full md:max-w-md px-4 py-3 rounded-xl border border-gray-200 bg-white text-sm outline-none focus:border-[#c49f2d] focus:ring-2 focus:ring-[#c49f2d]/15"
           />
         </label>
+
+        {pendingChecks.length > 0 ? (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3">
+            <p className="text-sm font-medium text-amber-900">
+              Результат збереження невідомий. Перевіряємо актуальний стан клієнта.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                for (const item of pendingChecks) {
+                  void syncUnknownClient(item.client, item.kind);
+                }
+              }}
+              disabled={Boolean(checkingId)}
+              className="mt-2 px-4 py-2 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] disabled:opacity-60"
+            >
+              {checkingId ? 'Перевірка...' : 'Повторити перевірку'}
+            </button>
+          </div>
+        ) : null}
 
         {sortBy === 'upcoming' && upcomingSoon.length > 0 && !search && (
           <div className="rounded-2xl border border-[#e8dfd2] bg-[#fbf7f1] p-4">
@@ -288,15 +512,15 @@ export default function ClientsTab() {
         )}
       </div>
 
-      {displayedClients.length === 0 ? (
+      {clients.length === 0 && pendingChecks.length === 0 ? (
         <p className="text-gray-500 italic">
           {search
             ? 'Нікого не знайдено за цим запитом.'
             : 'База клієнтів поки порожня.'}
         </p>
-      ) : (
+      ) : clients.length === 0 ? null : (
         <div className="grid gap-4">
-          {displayedClients.map((client) => (
+          {clients.map((client) => (
             <div
               key={client._id}
               className="p-5 border rounded-2xl bg-white shadow-sm border-gray-100 relative"
@@ -340,7 +564,6 @@ export default function ClientsTab() {
                   </p>
                 </div>
                 <div className="md:text-right shrink-0">
-                  {/* 👈 Змінили onClick: тепер він відкриває нашу модалку */}
                   <button
                     onClick={() =>
                       setAppointmentModal({ isOpen: true, client })
@@ -430,6 +653,41 @@ export default function ClientsTab() {
           ))}
         </div>
       )}
+
+      {loadMoreError ? (
+        <div className="pt-2 text-center">
+          <p className="text-sm text-red-600 mb-3">{loadMoreError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              void loadMoreClients();
+            }}
+            disabled={loadingMore}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] disabled:opacity-60"
+          >
+            Повторити завантаження
+          </button>
+        </div>
+      ) : null}
+
+      {hasMore && !loadMoreError ? (
+        <div className="pt-2 text-center">
+          <button
+            type="button"
+            onClick={() => {
+              void loadMoreClients();
+            }}
+            disabled={loadingMore}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] hover:bg-[#f7f3ee] disabled:opacity-60"
+          >
+            {loadingMore ? 'Завантаження...' : 'Завантажити ще'}
+          </button>
+        </div>
+      ) : null}
+
+      {loadingMore && !hasMore ? (
+        <p className="pt-2 text-center text-sm text-gray-400">Завантаження...</p>
+      ) : null}
     </div>
   );
 }
