@@ -1,10 +1,26 @@
 import { NextResponse } from 'next/server';
-import connectToDatabase from '@/lib/mongodb';
-import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import mongoose from 'mongoose';
+import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
+import {
+  CRM_READ_BUDGET_MS,
+  findCollectionWithAbort,
+  remainingBudget,
+} from '@/lib/mongo-abort';
 import { serializeLeadForAdmin } from '@/lib/crm-serialize';
 import Lead from '@/models/Lead';
 import { errorResponse } from '@/lib/api-helpers';
 import { resolveNotifyIncident, sanitizeLeadForAdmin } from '@/lib/lead-notify';
+import {
+  decodeLeadsCursor,
+  encodeLeadsCursor,
+  nextLeadsPhase,
+  OPEN_LEADS_SORT,
+  openLeadsPhaseQuery,
+  parseLeadsLimit,
+  startLeadsPhase,
+  type LeadsCursorKind,
+} from '@/lib/leads-pagination';
+import { isOpenAdminLeadStatus } from '@/lib/leads-list-state';
 import { objectIdSchema, patchLeadSchema } from '@/lib/validation';
 import { createPublicLead } from '@/lib/create-lead';
 import {
@@ -12,27 +28,79 @@ import {
   MONGO_UNAVAILABLE_MESSAGE,
 } from '@/lib/mongo-unavailable';
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
+    const { searchParams } = new URL(req.url);
+    const idRaw = searchParams.get('id');
+    if (idRaw) {
+      const idResult = objectIdSchema.safeParse(idRaw);
+      if (!idResult.success) {
+        return errorResponse('ID обов’язковий', 400);
+      }
+      await connectToDatabase();
+      const rows = await findCollectionWithAbort(
+        Lead.collection.name,
+        { _id: new mongoose.Types.ObjectId(idResult.data) },
+        { limit: 1 },
+      );
+      const doc = rows[0] as Record<string, unknown> | undefined;
+      if (!doc) return errorResponse('Заявку не знайдено', 404);
+      const lead = sanitizeLeadForAdmin(serializeLeadForAdmin(doc));
+      return NextResponse.json({
+        lead,
+        open: isOpenAdminLeadStatus(doc.status),
+      });
+    }
+
+    const limit = parseLeadsLimit(searchParams.get('limit'));
+    if (limit == null) {
+      return errorResponse('Невірний ліміт', 400);
+    }
+
+    const cursorRaw = searchParams.get('cursor');
+    const cursor = cursorRaw ? decodeLeadsCursor(cursorRaw) : null;
+    if (cursorRaw && !cursor) {
+      return errorResponse('Невірний курсор', 400);
+    }
+
     await connectToDatabase();
-    const leads = await findCollectionWithAbort(
-      Lead.collection.name,
-      {
-        $or: [
-          { status: { $in: ['Новий', 'В роботі'] } },
-          { status: { $exists: false } },
-          { status: null },
-        ],
-      },
-      { sort: { createdAt: -1 } },
-    );
-    return NextResponse.json(
-      leads.map((lead) =>
+    const deadline = Date.now() + CRM_READ_BUDGET_MS;
+    const rows: Record<string, unknown>[] = [];
+    let phase: LeadsCursorKind | null = startLeadsPhase(cursor);
+    let phaseCursor = cursor;
+    while (phase && rows.length < limit + 1) {
+      const timeoutMs = remainingBudget(deadline);
+      if (timeoutMs <= 0) {
+        throw new MongoUnavailableError('MongoDB operation timed out');
+      }
+      const batch = await findCollectionWithAbort(
+        Lead.collection.name,
+        openLeadsPhaseQuery(phase, phaseCursor),
+        {
+          sort: { ...OPEN_LEADS_SORT },
+          limit: limit + 1 - rows.length,
+          timeoutMs,
+        },
+      );
+      rows.push(...(batch as Record<string, unknown>[]));
+      phase = nextLeadsPhase(phase);
+      phaseCursor = null;
+    }
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page[page.length - 1] as
+      | { _id: unknown; createdAt?: unknown }
+      | undefined;
+
+    return NextResponse.json({
+      leads: page.map((lead) =>
         sanitizeLeadForAdmin(
           serializeLeadForAdmin(lead as Record<string, unknown>),
         ),
       ),
-    );
+      nextCursor: hasMore && last ? encodeLeadsCursor(last) : null,
+      hasMore,
+    });
   } catch (e) {
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
