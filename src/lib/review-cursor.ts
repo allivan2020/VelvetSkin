@@ -1,53 +1,94 @@
 import mongoose from 'mongoose';
 import {
   decodeOpaqueReviewCursor,
+  encodeAnchorReviewCursor,
   encodeArrayPhaseCursor,
   encodeOpaqueReviewCursor,
+  MAX_OPAQUE_BSON_BYTES,
+  serializeCreatedAt,
   type OpaqueReviewCursorPayload,
 } from '@/lib/review-cursor-crypto';
-import { classifyLegacyCursorKind, type ReviewCursorKey } from '@/lib/review-query';
+import {
+  classifyLegacyCursorKind,
+  legacyTokenTooLong,
+  type ReviewCursorKey,
+} from '@/lib/review-query';
 
 const objectId = /^[a-f0-9]{24}$/;
 const LEGACY_TOKEN_RE = /^[A-Za-z0-9_-]{1,2048}$/;
 
-export function encodeReviewCursor(
-  row: { _id: mongoose.Types.ObjectId; createdAt?: unknown },
+function tryOpaqueScalar(
   admin: boolean,
-  reverse = false,
+  reverse: boolean,
+  _id: mongoose.Types.ObjectId,
+  createdAt: unknown,
 ): string | null {
-  const id = row._id;
-  const createdAt = row.createdAt;
-  if (Array.isArray(createdAt)) {
-    return encodeArrayPhaseCursor(admin, reverse, id);
-  }
-  const kind = classifyLegacyCursorKind(createdAt);
-  if (kind === 'date') {
-    const value = createdAt as Date;
-    const iso = value.toISOString();
-    const token = Buffer.from(
-      JSON.stringify([admin, reverse, 'date', iso, String(id)]),
-    ).toString('base64url');
-    return LEGACY_TOKEN_RE.test(token) ? token : null;
-  }
-  if (kind === 'string') {
-    const token = Buffer.from(
-      JSON.stringify([admin, reverse, 'string', createdAt, String(id)]),
-    ).toString('base64url');
-    return LEGACY_TOKEN_RE.test(token) ? token : null;
-  }
-  if (kind === 'none') {
-    const token = Buffer.from(
-      JSON.stringify([admin, reverse, 'none', null, String(id)]),
-    ).toString('base64url');
-    return LEGACY_TOKEN_RE.test(token) ? token : null;
+  try {
+    const bytes = serializeCreatedAt(createdAt);
+    if (bytes.length > MAX_OPAQUE_BSON_BYTES) return null;
+  } catch {
+    return null;
   }
   return encodeOpaqueReviewCursor({
     admin,
     reverse,
     arrayPhase: false,
-    _id: id,
+    anchorOnly: false,
+    _id,
     createdAt,
   });
+}
+
+/** Never returns null — falls back to authenticated anchor cursor. */
+export function encodeReviewCursor(
+  row: { _id: mongoose.Types.ObjectId; createdAt?: unknown },
+  admin: boolean,
+  reverse = false,
+): string {
+  const id = row._id;
+  const createdAt = row.createdAt;
+  if (Array.isArray(createdAt)) {
+    return encodeArrayPhaseCursor(admin, reverse, id) ?? encodeAnchorReviewCursor(admin, reverse, id)!;
+  }
+  const kind = classifyLegacyCursorKind(createdAt);
+  if (kind === 'date') {
+    const value = createdAt as Date;
+    const iso = value.toISOString();
+    if (!legacyTokenTooLong(admin, reverse, 'date', iso, String(id))) {
+      const token = Buffer.from(
+        JSON.stringify([admin, reverse, 'date', iso, String(id)]),
+      ).toString('base64url');
+      if (LEGACY_TOKEN_RE.test(token)) return token;
+    }
+    return (
+      tryOpaqueScalar(admin, reverse, id, value) ??
+      encodeAnchorReviewCursor(admin, reverse, id)!
+    );
+  }
+  if (kind === 'string') {
+    const str = createdAt as string;
+    if (!legacyTokenTooLong(admin, reverse, 'string', str, String(id))) {
+      const token = Buffer.from(
+        JSON.stringify([admin, reverse, 'string', str, String(id)]),
+      ).toString('base64url');
+      if (LEGACY_TOKEN_RE.test(token)) return token;
+    }
+    return (
+      tryOpaqueScalar(admin, reverse, id, str) ??
+      encodeAnchorReviewCursor(admin, reverse, id)!
+    );
+  }
+  if (kind === 'none') {
+    const token = Buffer.from(
+      JSON.stringify([admin, reverse, 'none', null, String(id)]),
+    ).toString('base64url');
+    if (LEGACY_TOKEN_RE.test(token)) return token;
+    return encodeAnchorReviewCursor(admin, reverse, id)!;
+  }
+  return (
+    tryOpaqueScalar(admin, reverse, id, createdAt) ??
+    encodeAnchorReviewCursor(admin, reverse, id)!
+  );
 }
 
 function decodeLegacyCursor(
@@ -56,6 +97,7 @@ function decodeLegacyCursor(
   reverse: boolean,
 ): ReviewCursorKey | null {
   if (!LEGACY_TOKEN_RE.test(token) || token.startsWith('o.')) return null;
+  if (Buffer.from(token, 'base64url').toString('base64url') !== token) return null;
   try {
     const parsed = JSON.parse(Buffer.from(token, 'base64url').toString()) as unknown;
     if (!Array.isArray(parsed) || parsed.length !== 5) return null;
@@ -70,8 +112,9 @@ function decodeLegacyCursor(
         createdAt: undefined,
         _id: new mongoose.Types.ObjectId(id),
       };
-      const row = { _id: key._id, createdAt: undefined };
-      if (encodeReviewCursor(row, admin, reverse) !== token) return null;
+      if (encodeReviewCursor({ _id: key._id, createdAt: undefined }, admin, reverse) !== token) {
+        return null;
+      }
       return key;
     }
     if (kind === 'date' || kind === 'string') {
@@ -104,9 +147,8 @@ function decodeLegacyCursor(
 }
 
 function opaqueToKey(payload: OpaqueReviewCursorPayload): ReviewCursorKey {
-  if (payload.arrayPhase) {
-    return { kind: 'array', _id: payload._id };
-  }
+  if (payload.arrayPhase) return { kind: 'array', _id: payload._id };
+  if (payload.anchorOnly) return { kind: 'anchor', _id: payload._id };
   return { kind: 'opaque', createdAt: payload.createdAt, _id: payload._id };
 }
 

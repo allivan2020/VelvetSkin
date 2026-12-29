@@ -1,4 +1,4 @@
-import { reviewDisplayDates } from '@/lib/review-date';
+import { reviewAdminCreatedAt } from '@/lib/review-date';
 
 type VisitLike = {
   date?: unknown;
@@ -41,13 +41,9 @@ export function serializeClientForAdmin(doc: Record<string, unknown>) {
 }
 
 export function serializeReviewForAdmin(doc: Record<string, unknown>) {
-  const dates = reviewDisplayDates(doc.createdAt);
   return {
-    _id: doc._id,
-    name: asString(doc.name),
-    text: asString(doc.text),
-    createdAt: dates.createdAt || undefined,
-    formattedDate: dates.formattedDate || undefined,
+    ...doc,
+    createdAt: reviewAdminCreatedAt(doc.createdAt),
     source: asString(doc.source, 'Сайт') || 'Сайт',
     isApproved: doc.isApproved === true,
   };

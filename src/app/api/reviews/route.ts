@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
 import { errorResponse } from '@/lib/api-helpers';
-import { getApprovedReviews, reviewHeaders, reviewOptions } from '@/lib/reviews';
+import {
+  getApprovedReviews,
+  isReviewCursorAnchorMissing,
+  reviewHeaders,
+  reviewOptions,
+} from '@/lib/reviews';
 import { createPublicReview } from '@/lib/create-review';
 import {
   isMongoUnavailableError,
@@ -18,6 +23,9 @@ export async function GET(req?: Request) {
     const { reviews, nextCursor } = await getApprovedReviews(options);
     return NextResponse.json(reviews, { headers: reviewHeaders(nextCursor) });
   } catch (e) {
+    if (isReviewCursorAnchorMissing(e)) {
+      return errorResponse('Некоректна сторінка', 400);
+    }
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
     }

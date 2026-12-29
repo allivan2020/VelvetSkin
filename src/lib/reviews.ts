@@ -2,8 +2,10 @@ import mongoose from 'mongoose';
 import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
 import { findCollectionWithAbort, remainingBudget } from '@/lib/mongo-abort';
 import Review from '@/models/Review';
-import { formatReviewDateUTC, reviewDisplayDates, type ApprovedReview } from '@/lib/review-date';
+import { reviewCursorBsonOptions } from '@/lib/review-cursor-crypto';
+import { ReviewCursorAnchorMissingError } from '@/lib/review-cursor-errors';
 import { decodeReviewCursor, encodeReviewCursor } from '@/lib/review-cursor';
+import { formatReviewDateUTC, reviewDisplayDates, type ApprovedReview } from '@/lib/review-date';
 import {
   arrayPhaseFilter,
   scalarStreamFilter,
@@ -11,8 +13,7 @@ import {
 } from '@/lib/review-query';
 
 export type { ApprovedReview };
-export { formatReviewDateUTC, scalarStreamFilter, arrayPhaseFilter };
-export { reviewFilter } from '@/lib/review-legacy-filter';
+export { formatReviewDateUTC };
 export const REVIEW_READ_BUDGET_MS = 7_000;
 
 type Options = { admin: boolean; limit: number; reverse: boolean; cursor?: ReviewCursorKey };
@@ -39,9 +40,43 @@ type FetchOpts = {
   deadline: number;
   base: Record<string, unknown>;
   reverse: boolean;
-  admin: boolean;
   projection: Record<string, 0 | 1>;
 };
+
+const reviewBson = { bson: reviewCursorBsonOptions };
+
+async function resolveAnchorCursor(
+  opts: FetchOpts,
+  anchor: { kind: 'anchor'; _id: mongoose.Types.ObjectId },
+): Promise<ReviewCursorKey> {
+  const timeoutMs = remainingBudget(opts.deadline);
+  if (timeoutMs <= 0) throw new MongoUnavailableError('MongoDB read timed out');
+  const rows = await findCollectionWithAbort(
+    Review.collection.name,
+    { _id: anchor._id },
+    {
+      timeoutMs,
+      projection: { createdAt: 1 },
+      limit: 1,
+      ...reviewBson,
+    },
+  );
+  if (!rows[0]) throw new ReviewCursorAnchorMissingError();
+  return {
+    kind: 'opaque',
+    createdAt: (rows[0] as Record<string, unknown>).createdAt,
+    _id: anchor._id,
+  };
+}
+
+async function normalizeCursor(
+  opts: FetchOpts,
+  cursor: ReviewCursorKey | undefined,
+): Promise<ReviewCursorKey | null> {
+  if (!cursor) return null;
+  if (cursor.kind === 'anchor') return resolveAnchorCursor(opts, cursor);
+  return cursor;
+}
 
 async function fetchScalar(
   opts: FetchOpts,
@@ -59,6 +94,7 @@ async function fetchScalar(
       projection: opts.projection,
       sort: { createdAt: order, _id: order },
       limit,
+      ...reviewBson,
     },
   )) as Record<string, unknown>[];
 }
@@ -81,6 +117,7 @@ async function fetchArrays(
       projection: opts.projection,
       sort: { _id: order },
       limit,
+      ...reviewBson,
     },
   )) as Record<string, unknown>[];
 }
@@ -96,7 +133,7 @@ export async function readReviewPage({ admin, limit, cursor, reverse }: Options,
     createdAt: 1 as const,
     ...(admin ? { isApproved: 1 as const } : {}),
   };
-  const opts: FetchOpts = { deadline, base, reverse, admin, projection };
+  const opts: FetchOpts = { deadline, base, reverse, projection };
   const rows: Record<string, unknown>[] = [];
 
   if (id && admin) {
@@ -105,17 +142,18 @@ export async function readReviewPage({ admin, limit, cursor, reverse }: Options,
     const one = await findCollectionWithAbort(
       Review.collection.name,
       { _id: new mongoose.Types.ObjectId(id) },
-      { timeoutMs, projection, limit: 1 },
+      { timeoutMs, projection, limit: 1, ...reviewBson },
     );
     rows.push(...one);
   } else {
+    const resolved = await normalizeCursor(opts, cursor);
     const need = limit + 1;
-    if (cursor?.kind !== 'array') {
-      const batch = await fetchScalar(opts, cursor ?? null, need);
+    if (resolved?.kind !== 'array') {
+      const batch = await fetchScalar(opts, resolved, need);
       rows.push(...batch);
     }
     if (rows.length < need) {
-      const arrayCursor = cursor?.kind === 'array' ? cursor : null;
+      const arrayCursor = resolved?.kind === 'array' ? resolved : null;
       const batch = await fetchArrays(opts, arrayCursor, need - rows.length);
       rows.push(...batch);
     }
@@ -124,14 +162,14 @@ export async function readReviewPage({ admin, limit, cursor, reverse }: Options,
   const more = rows.length > limit;
   if (more) rows.pop();
   const last = rows[limit - 1];
-  let nextCursor: string | null = null;
-  if (more && last) {
-    nextCursor = encodeReviewCursor(
-      { _id: last._id as mongoose.Types.ObjectId, createdAt: last.createdAt },
-      admin,
-      reverse,
-    );
-  }
+  const nextCursor =
+    more && last
+      ? encodeReviewCursor(
+          { _id: last._id as mongoose.Types.ObjectId, createdAt: last.createdAt },
+          admin,
+          reverse,
+        )
+      : null;
   return { rows, nextCursor };
 }
 
@@ -153,4 +191,8 @@ export async function getApprovedReviews(options: Options = reviewOptions(undefi
 
 export function reviewHeaders(nextCursor: string | null) {
   return { 'Cache-Control': 'no-store', ...(nextCursor ? { 'X-Next-Cursor': nextCursor } : {}) };
+}
+
+export function isReviewCursorAnchorMissing(error: unknown): boolean {
+  return error instanceof ReviewCursorAnchorMissingError;
 }

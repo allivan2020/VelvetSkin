@@ -55,6 +55,13 @@ export async function mongoIsReachable(timeoutMs = 2_000): Promise<boolean> {
   }
 }
 
+export type FindCollectionBsonOptions = {
+  promoteLongs?: boolean;
+  promoteValues?: boolean;
+  promoteBuffers?: boolean;
+  bsonRegExp?: boolean;
+};
+
 export async function findCollectionWithAbort(
   collectionName: string,
   filter: Record<string, unknown>,
@@ -63,6 +70,7 @@ export async function findCollectionWithAbort(
     sort?: Record<string, 1 | -1>;
     projection?: Record<string, 0 | 1>;
     limit?: number;
+    bson?: FindCollectionBsonOptions;
   } = {},
 ) {
   const budget = Math.max(1, options.timeoutMs ?? CRM_READ_BUDGET_MS);
@@ -71,6 +79,7 @@ export async function findCollectionWithAbort(
       signal,
       maxTimeMS: budget,
       ...(options.projection ? { projection: options.projection } : {}),
+      ...(options.bson ?? {}),
     });
     if (options.sort) cursor = cursor.sort(options.sort);
     if (options.limit) cursor = cursor.limit(options.limit);
