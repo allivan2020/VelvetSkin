@@ -6,10 +6,10 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 const rs = await MongoMemoryReplSet.create({instanceOpts:[{port:31013}],replSet:{count:1}});
 const uri=rs.getUri('test');
-const server=spawn('node',['node_modules/next/dist/bin/next','start','-H','127.0.0.1','-p','3053'],{
+const server=spawn('node',['node_modules/next/dist/bin/next','start','-H','localhost','-p','3053'],{
   stdio:'inherit',env:{...process.env,MONGODB_URI:uri,ADMIN_PASSWORD:'isolated-local-only',TELEGRAM_BOT_TOKEN:'',TELEGRAM_CHAT_ID:'',GROQ_API_KEY:'dummy'}
 });
-const url='http://127.0.0.1:3053';
+const url='http://localhost:3053';
 let browser;
 try {
   await mongoose.connect(uri);
@@ -17,7 +17,7 @@ try {
     name:'Анна '+i,text:'Дуже задоволена результатом. Майстриня уважна й турботлива. У студії затишно, процедура пройшла швидко. Дякую! '.repeat(7),
     createdAt:new Date(Date.UTC(2026,11,25)-i*1000),source:'Сайт',isApproved:i<31
   })));
-  await delay(4000);
+  await delay(6500);
   browser=await chromium.launch();
   const page=await browser.newPage();
   await page.route('**/*',r=>r.request().url().startsWith(url+'/')?r.continue():r.abort());
