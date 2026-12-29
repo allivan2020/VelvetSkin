@@ -191,6 +191,30 @@ export function clientUpdatesPersisted(
   return checkClientUpdates(client, updates) === 'persisted';
 }
 
+/** Keeps the given update fields that are actually present. */
+export function pickClientUpdates<T extends object>(
+  updates: T,
+  fields: readonly string[],
+): Partial<T> {
+  const picked: Record<string, unknown> = {};
+  const source = updates as Record<string, unknown>;
+  for (const field of fields) {
+    if (source[field] !== undefined) picked[field] = source[field];
+  }
+  return picked as Partial<T>;
+}
+
+/** Removes fields resolved by a later confirmed write; null when none remain. */
+export function remainingClientUpdates<T extends object>(
+  pending: T,
+  resolved: object,
+): Partial<T> | null {
+  const done = resolved as Record<string, unknown>;
+  const fields = Object.keys(pending).filter((field) => done[field] === undefined);
+  const rest = pickClientUpdates(pending, fields);
+  return Object.keys(rest).length > 0 ? rest : null;
+}
+
 /** Drops a note draft only when it is still the value this write confirmed. */
 export function clearConfirmedNoteDraft(
   drafts: Record<string, string>,
