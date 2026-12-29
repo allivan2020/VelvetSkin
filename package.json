@@ -23,6 +23,8 @@
     "test:vs052b-r1r4": "tsx scripts/vs052b-r1r4.test.ts",
     "test:vs052b-r1r4-handlers": "tsx scripts/vs052b-r1r4-handlers.test.ts",
     "test:vs052c": "node --import tsx scripts/vs052c-reviews.test.ts",
+    "test:vs053b": "node --import tsx scripts/vs053b-reviews-createdat.test.ts",
+    "test:vs053b-browser": "node scripts/vs053b-browser.mjs",
     "test:vs052b-r5-handlers": "tsx scripts/vs052b-r5-handlers.test.ts"
   },
   "dependencies": {

@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
-import { readReviewPage, reviewHeaders, reviewOptions } from '@/lib/reviews';
+import {
+  isReviewCursorAnchorMissing,
+  readReviewPage,
+  reviewHeaders,
+  reviewOptions,
+} from '@/lib/reviews';
 import { serializeReviewForAdmin } from '@/lib/crm-serialize';
 import {
   isMongoUnavailableError,
@@ -29,6 +34,9 @@ export async function GET(req?: Request) {
     if (id && !reviews.length) return errorResponse('Відгук не знайдено', 404);
     return NextResponse.json(id ? { review: reviews[0] } : reviews, { headers: reviewHeaders(nextCursor) });
   } catch (e) {
+    if (isReviewCursorAnchorMissing(e)) {
+      return errorResponse('Некоректна сторінка', 400);
+    }
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
     }
@@ -53,7 +61,9 @@ export async function PATCH(req: Request) {
     );
 
     if (!updatedReview) return errorResponse('Відгук не знайдено', 404);
-    return NextResponse.json(updatedReview);
+    return NextResponse.json(
+      serializeReviewForAdmin(updatedReview.toObject() as Record<string, unknown>),
+    );
   } catch (e) {
     return errorResponse('Помилка оновлення', 500, e);
   }

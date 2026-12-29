@@ -1,3 +1,5 @@
+import { reviewAdminCreatedAt } from '@/lib/review-date';
+
 type VisitLike = {
   date?: unknown;
   zones?: unknown;
@@ -41,6 +43,7 @@ export function serializeClientForAdmin(doc: Record<string, unknown>) {
 export function serializeReviewForAdmin(doc: Record<string, unknown>) {
   return {
     ...doc,
+    createdAt: reviewAdminCreatedAt(doc.createdAt),
     source: asString(doc.source, 'Сайт') || 'Сайт',
     isApproved: doc.isApproved === true,
   };
