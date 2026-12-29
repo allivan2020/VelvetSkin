@@ -40,58 +40,35 @@ export async function expectedReviewWalkIds(
   return [...scalar, ...arrays].map((d) => String(d._id));
 }
 
-export function walkExplainStages(doc: {
-  executionStats?: {
-    executionTimeMillis?: number;
-    totalDocsExamined?: number;
-    totalKeysExamined?: number;
-    nReturned?: number;
-    executionStages?: Record<string, unknown>;
-  };
-}): {
-  chain: string[];
+type PlanNode = {
+  stage?: string;
   indexName?: string;
-  examined: number;
-  keys: number;
-  returned: number;
-  ms: number;
-} {
-  const stats = doc.executionStats;
-  const chain: string[] = [];
-  let node: Record<string, unknown> | undefined = stats?.executionStages as Record<string, unknown>;
-  let indexName: string | undefined;
-  while (node) {
-    const stage = node.stage;
-    if (typeof stage === 'string') chain.push(stage);
-    if (typeof node.indexName === 'string') indexName = node.indexName;
-    node = node.inputStage as Record<string, unknown> | undefined;
-  }
-  return {
-    chain,
-    indexName,
-    examined: stats?.totalDocsExamined ?? 0,
-    keys: stats?.totalKeysExamined ?? 0,
-    returned: stats?.nReturned ?? 0,
-    ms: stats?.executionTimeMillis ?? 0,
-  };
+  queryPlan?: PlanNode;
+  inputStage?: PlanNode;
+  inputStages?: PlanNode[];
+};
+
+function planChain(node: PlanNode | undefined): string {
+  if (!node) return '';
+  if (node.queryPlan) return planChain(node.queryPlan);
+  let out = `${node.stage ?? '?'}${node.indexName ? `[${node.indexName}]` : ''}`;
+  if (node.inputStage) out += ` <- ${planChain(node.inputStage)}`;
+  if (node.inputStages) out += ` <- (${node.inputStages.map(planChain).join(' | ')})`;
+  return out;
 }
 
-export async function timeExplain(
+export async function explainQuery(
   col: mongoose.mongo.Collection,
   filter: Record<string, unknown>,
   sort: Record<string, 1 | -1>,
   limit: number,
-  runs = 7,
-): Promise<{ p50: number; p95: number; sample: ReturnType<typeof walkExplainStages> }> {
-  const times: number[] = [];
-  let sample = walkExplainStages({});
-  for (let i = 0; i < runs; i++) {
-    const ex = await col.find(filter).sort(sort).limit(limit).explain('executionStats');
-    sample = walkExplainStages(ex);
-    times.push(sample.ms);
-  }
-  times.sort((a, b) => a - b);
-  const p50 = times[Math.floor(times.length / 2)] ?? 0;
-  const p95 = times[Math.ceil(times.length * 0.95) - 1] ?? 0;
-  return { p50, p95, sample };
+) {
+  const ex = await col.find(filter).sort(sort).limit(limit).explain('executionStats');
+  return {
+    plan: planChain(ex.queryPlanner?.winningPlan as PlanNode | undefined),
+    docs: Number(ex.executionStats?.totalDocsExamined ?? 0),
+    keys: Number(ex.executionStats?.totalKeysExamined ?? 0),
+    returned: Number(ex.executionStats?.nReturned ?? 0),
+    ms: Number(ex.executionStats?.executionTimeMillis ?? 0),
+  };
 }
