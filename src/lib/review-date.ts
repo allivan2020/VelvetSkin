@@ -8,6 +8,19 @@ export type ApprovedReview = {
   source?: string;
 };
 
+/** Public API: only ISO dates and parseable strings get a displayed date. */
+export function publicReviewDates(raw: unknown): { createdAt: string; formattedDate: string } {
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    const createdAt = raw.toISOString();
+    return { createdAt, formattedDate: formatReviewDateUTC(createdAt) };
+  }
+  if (typeof raw === 'string') {
+    const formattedDate = formatReviewDateUTC(raw);
+    return { createdAt: raw, formattedDate };
+  }
+  return { createdAt: '', formattedDate: '' };
+}
+
 /** Deterministic UTC date for hydration-safe rendering. */
 export function formatReviewDateUTC(value: string | Date): string {
   const d = value instanceof Date ? value : new Date(value);
