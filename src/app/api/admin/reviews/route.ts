@@ -53,7 +53,9 @@ export async function PATCH(req: Request) {
     );
 
     if (!updatedReview) return errorResponse('Відгук не знайдено', 404);
-    return NextResponse.json(updatedReview);
+    return NextResponse.json(
+      serializeReviewForAdmin(updatedReview.toObject() as Record<string, unknown>),
+    );
   } catch (e) {
     return errorResponse('Помилка оновлення', 500, e);
   }

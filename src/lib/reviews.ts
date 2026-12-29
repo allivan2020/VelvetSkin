@@ -2,74 +2,20 @@ import mongoose from 'mongoose';
 import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
 import { findCollectionWithAbort, remainingBudget } from '@/lib/mongo-abort';
 import Review from '@/models/Review';
-import { formatReviewDateUTC, publicReviewDates, type ApprovedReview } from '@/lib/review-date';
+import { formatReviewDateUTC, reviewDisplayDates, type ApprovedReview } from '@/lib/review-date';
+import { decodeReviewCursor, encodeReviewCursor } from '@/lib/review-cursor';
 import {
-  decodeReviewCursorValue,
-  encodeReviewCursorValue,
-  nextReviewPhase,
-  reviewCursorFromRow,
-  reviewPhaseFilter,
-  startReviewPhase,
-  type ReviewCreatedAtPhase,
-  type ReviewCursorPayload,
-} from '@/lib/review-pagination';
+  arrayPhaseFilter,
+  scalarStreamFilter,
+  type ReviewCursorKey,
+} from '@/lib/review-query';
 
 export type { ApprovedReview };
-export { formatReviewDateUTC };
+export { formatReviewDateUTC, scalarStreamFilter, arrayPhaseFilter };
+export { reviewFilter } from '@/lib/review-legacy-filter';
 export const REVIEW_READ_BUDGET_MS = 7_000;
 
-type Options = { admin: boolean; limit: number; reverse: boolean; cursor?: ReviewCursorPayload };
-const objectId = /^[a-f0-9]{24}$/;
-const PHASES = new Set<ReviewCreatedAtPhase>([
-  'regex', 'timestamp', 'date', 'bool', 'objectId', 'binData', 'object',
-  'string', 'numeric', 'array', 'undated',
-]);
-
-export function encodeReviewCursor(
-  row: { _id: mongoose.Types.ObjectId; createdAt?: unknown },
-  admin: boolean,
-  reverse = false,
-) {
-  const { phase, value, _id } = reviewCursorFromRow(row);
-  const payload = encodeReviewCursorValue(phase, value);
-  return Buffer.from(
-    JSON.stringify([admin, reverse, phase, payload, String(_id)]),
-  ).toString('base64url');
-}
-
-function decodeReviewCursorToken(
-  token: string,
-  admin: boolean,
-  reverse: boolean,
-): ReviewCursorPayload | null {
-  if (!/^[A-Za-z0-9_-]{1,4096}$/.test(token)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(token, 'base64url').toString()) as unknown;
-    if (!Array.isArray(parsed) || parsed.length !== 5) return null;
-    const [a, r, phase, rawValue, id] = parsed;
-    if (a !== admin || r !== reverse) return null;
-    if (typeof phase !== 'string' || !PHASES.has(phase as ReviewCreatedAtPhase)) return null;
-    if (typeof id !== 'string' || !objectId.test(id)) return null;
-    const value = decodeReviewCursorValue(phase as ReviewCreatedAtPhase, rawValue);
-    if (value === undefined) return null;
-    const cursor: ReviewCursorPayload = {
-      phase: phase as ReviewCreatedAtPhase,
-      value,
-      _id: new mongoose.Types.ObjectId(id),
-    };
-    if (encodeReviewCursor({ _id: cursor._id, createdAt: cursorValueForRow(cursor) }, admin, reverse) !== token) {
-      return null;
-    }
-    return cursor;
-  } catch {
-    return null;
-  }
-}
-
-function cursorValueForRow(cursor: ReviewCursorPayload): unknown {
-  if (cursor.phase === 'undated') return undefined;
-  return cursor.value;
-}
+type Options = { admin: boolean; limit: number; reverse: boolean; cursor?: ReviewCursorKey };
 
 export function reviewOptions(req: Request | undefined, admin: boolean): Options | null {
   const params = new URLSearchParams(req && new URL(req.url).search);
@@ -83,17 +29,74 @@ export function reviewOptions(req: Request | undefined, admin: boolean): Options
   const options = { admin, reverse, limit: Number(raw) };
   const token = params.get('cursor');
   if (token === null) return options;
-  const cursor = decodeReviewCursorToken(token, admin, reverse);
+  if (!/^[A-Za-z0-9_.-]{1,8192}$/.test(token)) return null;
+  const cursor = decodeReviewCursor(token, admin, reverse);
   if (!cursor) return null;
   return { ...options, cursor };
+}
+
+type FetchOpts = {
+  deadline: number;
+  base: Record<string, unknown>;
+  reverse: boolean;
+  admin: boolean;
+  projection: Record<string, 0 | 1>;
+};
+
+async function fetchScalar(
+  opts: FetchOpts,
+  cursor: ReviewCursorKey | null,
+  limit: number,
+): Promise<Record<string, unknown>[]> {
+  const timeoutMs = remainingBudget(opts.deadline);
+  if (timeoutMs <= 0) throw new MongoUnavailableError('MongoDB read timed out');
+  const order = opts.reverse ? 1 : -1;
+  return (await findCollectionWithAbort(
+    Review.collection.name,
+    scalarStreamFilter(opts.base, cursor, opts.reverse),
+    {
+      timeoutMs,
+      projection: opts.projection,
+      sort: { createdAt: order, _id: order },
+      limit,
+    },
+  )) as Record<string, unknown>[];
+}
+
+async function fetchArrays(
+  opts: FetchOpts,
+  cursor: ReviewCursorKey | null,
+  limit: number,
+): Promise<Record<string, unknown>[]> {
+  if (limit <= 0) return [];
+  const timeoutMs = remainingBudget(opts.deadline);
+  if (timeoutMs <= 0) throw new MongoUnavailableError('MongoDB read timed out');
+  const order = opts.reverse ? 1 : -1;
+  const arrayCursor = cursor?.kind === 'array' ? cursor : null;
+  return (await findCollectionWithAbort(
+    Review.collection.name,
+    arrayPhaseFilter(opts.base, arrayCursor, opts.reverse),
+    {
+      timeoutMs,
+      projection: opts.projection,
+      sort: { _id: order },
+      limit,
+    },
+  )) as Record<string, unknown>[];
 }
 
 export async function readReviewPage({ admin, limit, cursor, reverse }: Options, id?: string) {
   const deadline = Date.now() + REVIEW_READ_BUDGET_MS;
   await connectToDatabase();
-  const order = reverse ? 1 : -1;
-  const sort = { createdAt: order, _id: order } as const;
   const base = admin ? {} : { isApproved: true };
+  const projection = {
+    name: 1 as const,
+    text: 1 as const,
+    source: 1 as const,
+    createdAt: 1 as const,
+    ...(admin ? { isApproved: 1 as const } : {}),
+  };
+  const opts: FetchOpts = { deadline, base, reverse, admin, projection };
   const rows: Record<string, unknown>[] = [];
 
   if (id && admin) {
@@ -102,58 +105,40 @@ export async function readReviewPage({ admin, limit, cursor, reverse }: Options,
     const one = await findCollectionWithAbort(
       Review.collection.name,
       { _id: new mongoose.Types.ObjectId(id) },
-      {
-        timeoutMs,
-        projection: { name: 1, text: 1, source: 1, createdAt: 1, isApproved: 1 },
-        limit: 1,
-      },
+      { timeoutMs, projection, limit: 1 },
     );
     rows.push(...one);
   } else {
-    let phase = startReviewPhase(cursor ?? null, reverse);
-    let phaseCursor = cursor ?? null;
-    while (phase && rows.length < limit + 1) {
-      const timeoutMs = remainingBudget(deadline);
-      if (timeoutMs <= 0) throw new MongoUnavailableError('MongoDB read timed out');
-      const batch = await findCollectionWithAbort(
-        Review.collection.name,
-        { $and: [base, reviewPhaseFilter(phase, phaseCursor, reverse)] },
-        {
-          timeoutMs,
-          projection: {
-            name: 1,
-            text: 1,
-            source: 1,
-            createdAt: 1,
-            ...(admin ? { isApproved: 1 as const } : {}),
-          },
-          sort,
-          limit: limit + 1 - rows.length,
-        },
-      );
-      rows.push(...(batch as Record<string, unknown>[]));
-      phase = nextReviewPhase(phase, reverse);
-      phaseCursor = null;
+    const need = limit + 1;
+    if (cursor?.kind !== 'array') {
+      const batch = await fetchScalar(opts, cursor ?? null, need);
+      rows.push(...batch);
+    }
+    if (rows.length < need) {
+      const arrayCursor = cursor?.kind === 'array' ? cursor : null;
+      const batch = await fetchArrays(opts, arrayCursor, need - rows.length);
+      rows.push(...batch);
     }
   }
 
   const more = rows.length > limit;
   if (more) rows.pop();
   const last = rows[limit - 1];
-  return {
-    rows,
-    nextCursor: more && last ? encodeReviewCursor(
+  let nextCursor: string | null = null;
+  if (more && last) {
+    nextCursor = encodeReviewCursor(
       { _id: last._id as mongoose.Types.ObjectId, createdAt: last.createdAt },
       admin,
       reverse,
-    ) : null,
-  };
+    );
+  }
+  return { rows, nextCursor };
 }
 
 export async function getApprovedReviews(options: Options = reviewOptions(undefined, false)!) {
   const { rows, nextCursor } = await readReviewPage({ ...options, admin: false });
   const reviews: ApprovedReview[] = rows.map((row) => {
-    const dates = publicReviewDates(row.createdAt);
+    const dates = reviewDisplayDates(row.createdAt);
     return {
       _id: String(row._id),
       name: String(row.name ?? ''),
