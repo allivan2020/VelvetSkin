@@ -77,3 +77,31 @@ export async function findCollectionWithAbort(
     return cursor.toArray();
   });
 }
+
+export async function countCollectionWithAbort(
+  collectionName: string,
+  filter: Record<string, unknown> = {},
+  timeoutMs = CRM_READ_BUDGET_MS,
+) {
+  const budget = Math.max(1, timeoutMs);
+  return withMongoAbort(budget, (signal) =>
+    mongoose.connection.collection(collectionName).countDocuments(filter, {
+      signal,
+      maxTimeMS: budget,
+    }),
+  );
+}
+
+export async function aggregateCollectionWithAbort(
+  collectionName: string,
+  pipeline: Record<string, unknown>[],
+  timeoutMs = CRM_READ_BUDGET_MS,
+) {
+  const budget = Math.max(1, timeoutMs);
+  return withMongoAbort(budget, (signal) =>
+    mongoose.connection
+      .collection(collectionName)
+      .aggregate(pipeline, { signal, maxTimeMS: budget })
+      .toArray(),
+  );
+}

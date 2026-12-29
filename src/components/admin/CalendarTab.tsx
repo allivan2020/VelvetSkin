@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import toast, { Toaster } from 'react-hot-toast';
 import QRCode from 'qrcode';
 import { formatSlotUk, localTodayStr, weekDates } from '@/lib/appointments';
@@ -46,9 +46,19 @@ interface RemindersPayload {
 }
 
 export default function CalendarTab() {
-  const [clients, setClients] = useState<ClientSlot[]>([]);
+  const [weekSlots, setWeekSlots] = useState<ClientSlot[]>([]);
+  const [visits, setVisits] = useState<ClientSlot[]>([]);
   const [loading, setLoading] = useState(true);
+  const [weekError, setWeekError] = useState<string | null>(null);
+  const [weekLoading, setWeekLoading] = useState(true);
+  const [visitsError, setVisitsError] = useState<string | null>(null);
+  const [visitsHasMore, setVisitsHasMore] = useState(false);
+  const [visitsCursor, setVisitsCursor] = useState<string | null>(null);
+  const [loadingMoreVisits, setLoadingMoreVisits] = useState(false);
   const [anchor, setAnchor] = useState(todayStr);
+  const weekSeqRef = useRef(0);
+  const visitsSeqRef = useRef(0);
+  const visitsLockRef = useRef(false);
   const [feedUrl, setFeedUrl] = useState('');
   const [webcalUrl, setWebcalUrl] = useState('');
   const [feedConfigured, setFeedConfigured] = useState(false);
@@ -68,18 +78,95 @@ export default function CalendarTab() {
 
   const days = useMemo(() => weekDates(anchor), [anchor]);
 
-  const fetchClients = useCallback(async () => {
+  const fetchWeek = useCallback(async () => {
+    const requestId = ++weekSeqRef.current;
+    setWeekError(null);
+    setWeekLoading(true);
     try {
-      const res = await fetch('/api/clients');
+      const from = days[0];
+      const to = days[6];
+      const res = await fetch(
+        `/api/admin/calendar/appointments?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+      );
+      if (requestId !== weekSeqRef.current) return;
       if (!res.ok) throw new Error();
-      const data = (await res.json()) as ClientSlot[];
-      setClients(data.filter((c) => c.nextAppointment));
+      const data = (await res.json()) as { appointments?: ClientSlot[] };
+      if (requestId !== weekSeqRef.current) return;
+      setWeekSlots(Array.isArray(data.appointments) ? data.appointments : []);
     } catch {
+      if (requestId !== weekSeqRef.current) return;
+      setWeekError('Не вдалося завантажити записи');
       toast.error('Не вдалося завантажити записи');
     } finally {
-      setLoading(false);
+      if (requestId === weekSeqRef.current) {
+        setWeekLoading(false);
+        setLoading(false);
+      }
+    }
+  }, [days]);
+
+  const fetchVisits = useCallback(async () => {
+    const requestId = ++visitsSeqRef.current;
+    setVisitsError(null);
+    try {
+      const res = await fetch('/api/admin/calendar/appointments?list=1&limit=30');
+      if (requestId !== visitsSeqRef.current) return;
+      if (!res.ok) throw new Error();
+      const data = (await res.json()) as {
+        appointments?: ClientSlot[];
+        nextCursor?: string | null;
+        hasMore?: boolean;
+      };
+      if (requestId !== visitsSeqRef.current) return;
+      setVisits(Array.isArray(data.appointments) ? data.appointments : []);
+      setVisitsCursor(data.nextCursor || null);
+      setVisitsHasMore(Boolean(data.hasMore && data.nextCursor));
+    } catch {
+      if (requestId !== visitsSeqRef.current) return;
+      setVisitsError('Не вдалося завантажити список візитів');
+      toast.error('Не вдалося завантажити список візитів');
     }
   }, []);
+
+  const loadMoreVisits = useCallback(async () => {
+    if (!visitsHasMore || !visitsCursor || visitsLockRef.current) return;
+    visitsLockRef.current = true;
+    setLoadingMoreVisits(true);
+    const requestId = visitsSeqRef.current;
+    try {
+      const res = await fetch(
+        `/api/admin/calendar/appointments?list=1&limit=30&cursor=${encodeURIComponent(visitsCursor)}`,
+      );
+      if (requestId !== visitsSeqRef.current) return;
+      if (!res.ok) throw new Error();
+      const data = (await res.json()) as {
+        appointments?: ClientSlot[];
+        nextCursor?: string | null;
+        hasMore?: boolean;
+      };
+      if (requestId !== visitsSeqRef.current) return;
+      const incoming = Array.isArray(data.appointments) ? data.appointments : [];
+      setVisits((prev) => {
+        const seen = new Set(prev.map((item) => item._id));
+        const next = [...prev];
+        for (const item of incoming) {
+          if (seen.has(item._id)) continue;
+          seen.add(item._id);
+          next.push(item);
+        }
+        return next;
+      });
+      setVisitsCursor(data.nextCursor || null);
+      setVisitsHasMore(Boolean(data.hasMore && data.nextCursor));
+    } catch {
+      if (requestId !== visitsSeqRef.current) return;
+      setVisitsError('Не вдалося завантажити список візитів');
+      toast.error('Не вдалося завантажити список візитів');
+    } finally {
+      visitsLockRef.current = false;
+      setLoadingMoreVisits(false);
+    }
+  }, [visitsCursor, visitsHasMore]);
 
   const fetchFeedSettings = useCallback(async () => {
     try {
@@ -128,11 +215,15 @@ export default function CalendarTab() {
   }, []);
 
   useEffect(() => {
-    fetchClients();
+    void fetchWeek();
+  }, [fetchWeek]);
+
+  useEffect(() => {
+    void fetchVisits();
     fetchFeedSettings();
     fetchReminders();
     fetchPersonalCalendar();
-  }, [fetchClients, fetchFeedSettings, fetchReminders, fetchPersonalCalendar]);
+  }, [fetchVisits, fetchFeedSettings, fetchReminders, fetchPersonalCalendar]);
 
   useEffect(() => {
     const target = webcalUrl || feedUrl;
@@ -216,7 +307,7 @@ export default function CalendarTab() {
   const byDay = useMemo(() => {
     const map = new Map<string, ClientSlot[]>();
     for (const day of days) map.set(day, []);
-    for (const c of clients) {
+    for (const c of weekSlots) {
       const list = map.get(c.nextAppointment);
       if (list) list.push(c);
     }
@@ -228,7 +319,7 @@ export default function CalendarTab() {
       );
     }
     return map;
-  }, [clients, days]);
+  }, [weekSlots, days]);
 
   if (loading) {
     return (
@@ -459,6 +550,20 @@ export default function CalendarTab() {
         )}
       </div>
 
+      {weekError ? (
+        <div className="rounded-2xl border border-red-100 bg-red-50 p-4 text-center">
+          <p className="text-sm text-red-600 font-medium mb-3">{weekError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              void fetchWeek();
+            }}
+            className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#c49f2d] text-white shadow-md"
+          >
+            Повторити завантаження
+          </button>
+        </div>
+      ) : (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
         {days.map((day, i) => {
           const slots = byDay.get(day) || [];
@@ -482,7 +587,9 @@ export default function CalendarTab() {
                   {day.slice(8)}
                 </span>
               </div>
-              {slots.length === 0 ? (
+              {weekLoading ? (
+                <p className="text-xs text-gray-400 italic">...</p>
+              ) : slots.length === 0 ? (
                 <p className="text-xs text-gray-400 italic">Вільно</p>
               ) : (
                 <ul className="space-y-2">
@@ -510,20 +617,28 @@ export default function CalendarTab() {
           );
         })}
       </div>
+      )}
 
       <div>
         <h3 className="text-sm font-bold text-gray-700 mb-2">Усі активні записи</h3>
-        {clients.length === 0 ? (
+        {visitsError && visits.length === 0 ? (
+          <div className="py-4">
+            <p className="text-sm text-red-600 mb-3">{visitsError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                void fetchVisits();
+              }}
+              className="px-5 py-2.5 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142]"
+            >
+              Повторити завантаження
+            </button>
+          </div>
+        ) : visits.length === 0 ? (
           <p className="text-sm text-gray-500 italic">Немає запланованих візитів.</p>
         ) : (
           <ul className="space-y-2">
-            {[...clients]
-              .sort((a, b) =>
-                `${a.nextAppointment}T${a.nextAppointmentTime || '10:00'}`.localeCompare(
-                  `${b.nextAppointment}T${b.nextAppointmentTime || '10:00'}`,
-                ),
-              )
-              .map((c) => (
+            {visits.map((c) => (
                 <li
                   key={c._id}
                   className="flex flex-wrap items-center justify-between gap-2 text-sm border border-gray-100 rounded-xl bg-white px-4 py-3"
@@ -531,11 +646,26 @@ export default function CalendarTab() {
                   <span className="font-semibold text-gray-900">{c.name}</span>
                   <span className="text-[#856142]">
                     {formatSlotUk(c.nextAppointment, c.nextAppointmentTime)}
+                    {c.nextAppointmentService ? ` · ${c.nextAppointmentService}` : ''}
                   </span>
                 </li>
               ))}
           </ul>
         )}
+        {visitsHasMore ? (
+          <div className="pt-3 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                void loadMoreVisits();
+              }}
+              disabled={loadingMoreVisits}
+              className="px-5 py-2.5 rounded-xl text-sm font-bold border border-[#e4d9cb] bg-white text-[#856142] disabled:opacity-60"
+            >
+              {loadingMoreVisits ? 'Завантаження...' : 'Завантажити ще'}
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

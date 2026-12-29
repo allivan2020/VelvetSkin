@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
-import connectToDatabase from '@/lib/mongodb';
-import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import mongoose from 'mongoose';
+import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
+import {
+  aggregateCollectionWithAbort,
+  countCollectionWithAbort,
+  CRM_READ_BUDGET_MS,
+  findCollectionWithAbort,
+  remainingBudget,
+} from '@/lib/mongo-abort';
 import { serializeClientForAdmin } from '@/lib/crm-serialize';
 import {
   isMongoUnavailableError,
@@ -16,20 +23,176 @@ import {
 import { formatSlotUk, isFutureAppointmentSlot } from '@/lib/appointments';
 import { AcceptLeadError } from '@/lib/accept-lead';
 import { withPhoneLock } from '@/lib/phone-lock';
+import {
+  bookedAppointmentSortPipeline,
+  BOOKED_APPOINTMENT_FILTER,
+  CLIENTS_UPCOMING_LIMIT,
+  clientsPhaseMatch,
+  decodeClientsCursor,
+  encodeClientsCursor,
+  NEWEST_CLIENTS_SORT,
+  nextClientsPhase,
+  parseClientsLimit,
+  parseClientsSearch,
+  parseClientsSort,
+  startClientsPhase,
+  UNBOOKED_CLIENTS_SORT,
+  type ClientsCursor,
+  type ClientsCursorKind,
+  type ClientsSort,
+} from '@/lib/clients-pagination';
 
-export async function GET() {
+function serializeClient(doc: Record<string, unknown>) {
+  return serializeClientForAdmin({
+    ...doc,
+    _id: String(doc._id),
+  });
+}
+
+async function loadClientsPage(input: {
+  limit: number;
+  sort: ClientsSort;
+  q: string;
+  cursor: ClientsCursor | null;
+}) {
+  const deadline = Date.now() + CRM_READ_BUDGET_MS;
+  const rows: Record<string, unknown>[] = [];
+  let phase: ClientsCursorKind | null = startClientsPhase(
+    input.sort,
+    input.cursor,
+  );
+  let phaseCursor = input.cursor;
+
+  while (phase && rows.length < input.limit + 1) {
+    const timeoutMs = remainingBudget(deadline);
+    if (timeoutMs <= 0) {
+      throw new MongoUnavailableError('MongoDB operation timed out');
+    }
+    const need = input.limit + 1 - rows.length;
+    const match = clientsPhaseMatch({
+      sort: input.sort,
+      q: input.q,
+      phase,
+      cursor: phaseCursor,
+    });
+    const batch =
+      input.sort === 'upcoming' && phase === 'booked'
+        ? await aggregateCollectionWithAbort(
+            Client.collection.name,
+            bookedAppointmentSortPipeline(match, need, phaseCursor),
+            timeoutMs,
+          )
+        : await findCollectionWithAbort(Client.collection.name, match, {
+            sort:
+              input.sort === 'newest'
+                ? { ...NEWEST_CLIENTS_SORT }
+                : { ...UNBOOKED_CLIENTS_SORT },
+            limit: need,
+            timeoutMs,
+          });
+    rows.push(...(batch as Record<string, unknown>[]));
+    phase = nextClientsPhase(input.sort, phase);
+    phaseCursor = null;
+  }
+
+  return rows;
+}
+
+async function loadUpcomingPreview(timeoutMs: number) {
+  const rows = await aggregateCollectionWithAbort(
+    Client.collection.name,
+    bookedAppointmentSortPipeline(
+      BOOKED_APPOINTMENT_FILTER,
+      CLIENTS_UPCOMING_LIMIT,
+    ),
+    timeoutMs,
+  );
+  return (rows as Record<string, unknown>[]).map(serializeClient);
+}
+
+export async function GET(req: Request) {
   try {
+    const { searchParams } = new URL(req.url);
+    const idRaw = searchParams.get('id');
+    if (idRaw) {
+      const idResult = objectIdSchema.safeParse(idRaw);
+      if (!idResult.success) {
+        return errorResponse('ID обов’язковий', 400);
+      }
+      await connectToDatabase();
+      const rows = await findCollectionWithAbort(
+        Client.collection.name,
+        { _id: new mongoose.Types.ObjectId(idResult.data) },
+        { limit: 1 },
+      );
+      const doc = rows[0] as Record<string, unknown> | undefined;
+      if (!doc) return errorResponse('Клієнта не знайдено', 404);
+      return NextResponse.json({ client: serializeClient(doc) });
+    }
+
+    const limit = parseClientsLimit(searchParams.get('limit'));
+    if (limit == null) {
+      return errorResponse('Невірний ліміт', 400);
+    }
+    const sort = parseClientsSort(searchParams.get('sort'));
+    if (sort == null) {
+      return errorResponse('Невірне сортування', 400);
+    }
+    const q = parseClientsSearch(searchParams.get('q'));
+    if (q == null) {
+      return errorResponse('Невірний пошук', 400);
+    }
+
+    const cursorRaw = searchParams.get('cursor');
+    const cursor = cursorRaw ? decodeClientsCursor(cursorRaw) : null;
+    if (cursorRaw && !cursor) {
+      return errorResponse('Невірний курсор', 400);
+    }
+    if (cursor && (cursor.sort !== sort || cursor.q !== q)) {
+      return errorResponse('Невірний курсор', 400);
+    }
+
     await connectToDatabase();
-    const clients = await findCollectionWithAbort(
+    const deadline = Date.now() + CRM_READ_BUDGET_MS;
+    const rows = await loadClientsPage({ limit, sort, q, cursor });
+    const timeoutMs = remainingBudget(deadline);
+    if (timeoutMs <= 0) {
+      throw new MongoUnavailableError('MongoDB operation timed out');
+    }
+    const total = await countCollectionWithAbort(
       Client.collection.name,
       {},
-      { sort: { updatedAt: -1 } },
+      timeoutMs,
     );
-    return NextResponse.json(
-      clients.map((client) =>
-        serializeClientForAdmin(client as Record<string, unknown>),
-      ),
-    );
+    const upcomingTimeout = remainingBudget(deadline);
+    if (upcomingTimeout <= 0) {
+      throw new MongoUnavailableError('MongoDB operation timed out');
+    }
+    const upcoming = await loadUpcomingPreview(upcomingTimeout);
+
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page[page.length - 1];
+
+    return NextResponse.json({
+      clients: page.map(serializeClient),
+      nextCursor:
+        hasMore && last
+          ? encodeClientsCursor({
+              sort,
+              q,
+              doc: last as {
+                _id: unknown;
+                updatedAt?: unknown;
+                nextAppointment?: unknown;
+                nextAppointmentTime?: unknown;
+              },
+            })
+          : null,
+      hasMore,
+      total,
+      upcoming,
+    });
   } catch (e) {
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
