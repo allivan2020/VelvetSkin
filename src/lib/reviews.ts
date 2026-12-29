@@ -1,6 +1,12 @@
 import mongoose from 'mongoose';
 import connectToDatabase, { MongoUnavailableError } from '@/lib/mongodb';
-import { findCollectionWithAbort, remainingBudget } from '@/lib/mongo-abort';
+import {
+  aggregateCollectionWithAbort,
+  findCollectionWithAbort,
+  listIndexesWithAbort,
+  remainingBudget,
+} from '@/lib/mongo-abort';
+import { isMongoUnavailableError } from '@/lib/mongo-unavailable';
 import Review from '@/models/Review';
 import { reviewCursorBsonOptions } from '@/lib/review-cursor-crypto';
 import { ReviewCursorAnchorMissingError } from '@/lib/review-cursor-errors';
@@ -8,6 +14,8 @@ import { decodeReviewCursor, encodeReviewCursor } from '@/lib/review-cursor';
 import { formatReviewDateUTC, reviewDisplayDates, type ApprovedReview } from '@/lib/review-date';
 import {
   arrayPhaseFilter,
+  boundsArrayLookup,
+  reverseScanPipeline,
   scalarStreamFilter,
   type ReviewCursorKey,
 } from '@/lib/review-query';
@@ -62,11 +70,9 @@ async function resolveAnchorCursor(
     },
   );
   if (!rows[0]) throw new ReviewCursorAnchorMissingError();
-  return {
-    kind: 'opaque',
-    createdAt: (rows[0] as Record<string, unknown>).createdAt,
-    _id: anchor._id,
-  };
+  const createdAt = (rows[0] as Record<string, unknown>).createdAt;
+  if (Array.isArray(createdAt)) return { kind: 'array', _id: anchor._id };
+  return { kind: 'opaque', createdAt, _id: anchor._id };
 }
 
 async function normalizeCursor(
@@ -122,6 +128,45 @@ async function fetchArrays(
   )) as Record<string, unknown>[];
 }
 
+async function hasArrayLookupIndex(opts: FetchOpts): Promise<boolean> {
+  const timeoutMs = remainingBudget(opts.deadline);
+  if (timeoutMs <= 0) throw new MongoUnavailableError('MongoDB read timed out');
+  try {
+    const indexes = await listIndexesWithAbort(Review.collection.name, timeoutMs);
+    return indexes.some(boundsArrayLookup);
+  } catch (error) {
+    // Both read strategies return the same order; only their cost differs.
+    if (isMongoUnavailableError(error)) throw error;
+    return true;
+  }
+}
+
+/** Reverse mirrors forward: arrays come first, then scalars. */
+async function fetchReverse(
+  opts: FetchOpts,
+  cursor: ReviewCursorKey | null,
+  need: number,
+): Promise<Record<string, unknown>[]> {
+  if (cursor && cursor.kind !== 'array') return fetchScalar(opts, cursor, need);
+
+  if (!(await hasArrayLookupIndex(opts))) {
+    const timeoutMs = remainingBudget(opts.deadline);
+    if (timeoutMs <= 0) throw new MongoUnavailableError('MongoDB read timed out');
+    return (await aggregateCollectionWithAbort(
+      Review.collection.name,
+      reverseScanPipeline(opts.base, cursor?._id ?? null, need, opts.projection),
+      timeoutMs,
+      reviewCursorBsonOptions,
+    )) as Record<string, unknown>[];
+  }
+
+  const [arrays, scalars] = await Promise.all([
+    fetchArrays(opts, cursor, need),
+    fetchScalar(opts, null, need),
+  ]);
+  return [...arrays, ...scalars].slice(0, need);
+}
+
 export async function readReviewPage({ admin, limit, cursor, reverse }: Options, id?: string) {
   const deadline = Date.now() + REVIEW_READ_BUDGET_MS;
   await connectToDatabase();
@@ -148,14 +193,18 @@ export async function readReviewPage({ admin, limit, cursor, reverse }: Options,
   } else {
     const resolved = await normalizeCursor(opts, cursor);
     const need = limit + 1;
-    if (resolved?.kind !== 'array') {
-      const batch = await fetchScalar(opts, resolved, need);
-      rows.push(...batch);
-    }
-    if (rows.length < need) {
-      const arrayCursor = resolved?.kind === 'array' ? resolved : null;
-      const batch = await fetchArrays(opts, arrayCursor, need - rows.length);
-      rows.push(...batch);
+    if (reverse) {
+      rows.push(...(await fetchReverse(opts, resolved, need)));
+    } else {
+      if (resolved?.kind !== 'array') {
+        const batch = await fetchScalar(opts, resolved, need);
+        rows.push(...batch);
+      }
+      if (rows.length < need) {
+        const arrayCursor = resolved?.kind === 'array' ? resolved : null;
+        const batch = await fetchArrays(opts, arrayCursor, need - rows.length);
+        rows.push(...batch);
+      }
     }
   }
 

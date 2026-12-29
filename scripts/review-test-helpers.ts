@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { arrayPhaseFilter, scalarStreamFilter } from '../src/lib/review-query';
+import { arrayPhaseFilter, reverseScanPipeline, scalarStreamFilter } from '../src/lib/review-query';
 
 type Key = { _id: mongoose.Types.ObjectId; createdAt?: Date | string | null };
 
@@ -21,7 +21,7 @@ export function reviewFilter(admin: boolean, cursor?: Key, reverse = false) {
   return { ...base, $or: ranges };
 }
 
-export { scalarStreamFilter, arrayPhaseFilter };
+export { scalarStreamFilter, arrayPhaseFilter, reverseScanPipeline };
 
 export async function expectedReviewWalkIds(
   col: mongoose.mongo.Collection,
@@ -37,7 +37,7 @@ export async function expectedReviewWalkIds(
     .find({ $and: [filter, { $expr: { $isArray: '$createdAt' } }] })
     .sort({ _id: order })
     .toArray();
-  return [...scalar, ...arrays].map((d) => String(d._id));
+  return (reverse ? [...arrays, ...scalar] : [...scalar, ...arrays]).map((d) => String(d._id));
 }
 
 type PlanNode = {

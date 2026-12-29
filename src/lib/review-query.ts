@@ -80,13 +80,71 @@ export function scalarStreamFilter(
   return { $and: clauses };
 }
 
+/**
+ * In `$expr` every array sorts above `{}` and below the empty BinData.
+ * MongoDB turns this range into index bounds only while the `createdAt`
+ * index is not multikey, so a collection without arrays is answered from
+ * the index. Once an array exists the bounds are dropped and all arrays match.
+ */
+function arrayMatchExpr(): Record<string, unknown> {
+  const lowestBinary = new mongoose.mongo.BSON.Binary(Buffer.alloc(0), 0);
+  return {
+    $expr: {
+      $and: [
+        { $gte: ['$createdAt', { $literal: {} }] },
+        { $lt: ['$createdAt', { $literal: lowestBinary }] },
+        { $isArray: '$createdAt' },
+      ],
+    },
+  };
+}
+
+/** Whether an index lets `arrayPhaseFilter` skip a collection scan. */
+export function boundsArrayLookup(index: Record<string, unknown>): boolean {
+  if (index.hidden || index.sparse || index.partialFilterExpression || index.collation) {
+    return false;
+  }
+  const keys = Object.entries((index.key ?? {}) as Record<string, unknown>);
+  const ordered = (entry: [string, unknown] | undefined, field: string) =>
+    entry?.[0] === field && (entry[1] === 1 || entry[1] === -1);
+  return ordered(keys[0], 'createdAt') || (ordered(keys[0], 'isApproved') && ordered(keys[1], 'createdAt'));
+}
+
+/**
+ * Reverse order in one pass: arrays by `_id`, then scalars by `{ createdAt, _id }`.
+ * Used when no index can bound the array lookup, so the collection is scanned once.
+ */
+export function reverseScanPipeline(
+  base: Record<string, unknown>,
+  afterArrayId: mongoose.Types.ObjectId | null,
+  limit: number,
+  projection: Record<string, 0 | 1>,
+): Record<string, unknown>[] {
+  const isArray = { $isArray: '$createdAt' };
+  const match = afterArrayId
+    ? { $and: [base, { $or: [notArrayExpr(), { _id: { $gt: afterArrayId } }] }] }
+    : base;
+  return [
+    { $match: match },
+    {
+      $addFields: {
+        _reviewArray: isArray,
+        _reviewKey: { $cond: [isArray, null, '$createdAt'] },
+      },
+    },
+    { $sort: { _reviewArray: -1, _reviewKey: 1, _id: 1 } },
+    { $limit: limit },
+    { $project: projection },
+  ];
+}
+
 export function arrayPhaseFilter(
   base: Record<string, unknown>,
   cursor: ReviewCursorKey | null,
   reverse: boolean,
 ): Record<string, unknown> {
   const op = exprOp(reverse);
-  const typeMatch = { $expr: { $isArray: '$createdAt' } };
+  const typeMatch = arrayMatchExpr();
   if (cursor?.kind === 'array') {
     return { $and: [base, typeMatch, { _id: { [op]: cursor._id } }] };
   }

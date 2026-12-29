@@ -105,12 +105,26 @@ export async function aggregateCollectionWithAbort(
   collectionName: string,
   pipeline: Record<string, unknown>[],
   timeoutMs = CRM_READ_BUDGET_MS,
+  bson: FindCollectionBsonOptions = {},
 ) {
   const budget = Math.max(1, timeoutMs);
   return withMongoAbort(budget, (signal) =>
     mongoose.connection
       .collection(collectionName)
-      .aggregate(pipeline, { signal, maxTimeMS: budget })
+      .aggregate(pipeline, { signal, maxTimeMS: budget, ...bson })
       .toArray(),
   );
+}
+
+export async function listIndexesWithAbort(
+  collectionName: string,
+  timeoutMs = CRM_READ_BUDGET_MS,
+): Promise<Record<string, unknown>[]> {
+  const budget = Math.max(1, timeoutMs);
+  return withMongoAbort(budget, async (signal) => {
+    const db = mongoose.connection.db;
+    if (!db) throw new MongoUnavailableError();
+    const result = await db.command({ listIndexes: collectionName, maxTimeMS: budget }, { signal });
+    return (result.cursor?.firstBatch ?? []) as Record<string, unknown>[];
+  });
 }

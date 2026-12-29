@@ -8,6 +8,7 @@ import {
   arrayPhaseFilter,
   expectedReviewWalkIds,
   explainQuery,
+  reverseScanPipeline,
   reviewFilter,
   scalarStreamFilter,
 } from './review-test-helpers';
@@ -162,9 +163,49 @@ async function main() {
       }
     });
 
+    await run('reverse walk mirrors forward walk when createdAt holds arrays', async () => {
+      await col.dropIndexes();
+      const day = (i: number) => new Date(Date.UTC(2025, 0, i + 1));
+      const arrayValues: unknown[] = [[], [day(3)], [day(1), day(9)], [1, 'a'], [[day(2)]], [{ [SECRET]: 1 }]];
+      const shapes = [
+        { scalars: 14, arrays: 1 },
+        { scalars: 14, arrays: 3 },
+        { scalars: 12, arrays: 12 },
+        { scalars: 0, arrays: 5 },
+      ];
+      for (const indexed of [false, true]) {
+        if (indexed) await col.createIndexes(INDEXES);
+        for (const { scalars, arrays } of shapes) {
+          await col.deleteMany({});
+          const withId = (doc: Record<string, unknown>) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
+          const scalarDocs = Array.from({ length: scalars }, (_, i) => withId(review(day(i))));
+          const arrayDocs = Array.from({ length: arrays }, (_, i) => withId(review(arrayValues[i % arrayValues.length])));
+          await col.insertMany([...scalarDocs, ...arrayDocs, review([day(0)], false), review(day(20), false)]);
+          const expected = [...scalarDocs.reverse(), ...arrayDocs.reverse()].map((d) => String(d._id));
+          for (const limit of [1, 2, 3, 10]) {
+            const forward = (await walk(PUBLIC, limit)).ids;
+            const reverse = (await walk(REVERSE, limit)).ids;
+            assert.deepEqual(forward, expected, `forward ${scalars}+${arrays} limit=${limit}`);
+            assert.deepEqual(reverse, [...forward].reverse(), `reverse ${scalars}+${arrays} limit=${limit}`);
+          }
+          // The carousel opens with one reverse row, then continues in pages of ten.
+          const first = await get(REVERSE, 1);
+          const seen = ((await first.json()) as { _id: string }[]).map((r) => r._id);
+          let cursor = first.headers.get('X-Next-Cursor');
+          assert.equal(decodeReviewCursor(cursor!, false, true)?.kind, 'array');
+          while (cursor) {
+            const res = await get(REVERSE, 10, cursor);
+            seen.push(...((await res.json()) as { _id: string }[]).map((r) => r._id));
+            cursor = res.headers.get('X-Next-Cursor');
+          }
+          assert.deepEqual(seen, [...expected].reverse());
+        }
+      }
+      await col.dropIndexes();
+    });
+
     await run('opaque cursor: tampering, scope, deleted anchor', async () => {
       await col.deleteMany({});
-      await col.dropIndexes();
       await col.insertMany([review({ [SECRET]: 1 }), review({ [SECRET]: 1 }), review(3), review(2)]);
       const { ids, cursors } = await expectFullWalk(PUBLIC, 1);
       const cursor = cursors[0];
@@ -203,6 +244,31 @@ async function main() {
       assert.equal(finds, 1);
     });
 
+    const profiled = async (fn: () => Promise<unknown>) => {
+      const db = mongoose.connection.db!;
+      await db.command({ profile: 0 });
+      await db.collection('system.profile').drop().catch(() => undefined);
+      await db.command({ profile: 2 });
+      try {
+        await fn();
+      } finally {
+        await db.command({ profile: 0 });
+      }
+      const ops = await db.collection('system.profile').find({ ns: `${db.databaseName}.reviews` }).toArray();
+      return ops.filter((op) => op.command?.find || op.command?.aggregate);
+    };
+
+    await run('reverse reads: one scan without index, one query after a scalar cursor', async () => {
+      const ops = await profiled(() => readReviewPage({ admin: false, limit: 1, reverse: true }));
+      assert.equal(ops.length, 1);
+      assert.ok(ops[0].command.aggregate);
+      const { nextCursor } = await readReviewPage({ admin: false, limit: 1, reverse: true });
+      const cursor = decodeReviewCursor(nextCursor!, false, true)!;
+      const next = await profiled(() => readReviewPage({ admin: false, limit: 10, reverse: true, cursor }));
+      assert.equal(next.length, 1);
+      assert.ok(next[0].command.find);
+    });
+
     await run('explain on 50,000 Date reviews', async () => {
       await col.deleteMany({});
       for (let i = 0; i < 50_000; i += 5000) {
@@ -226,7 +292,9 @@ async function main() {
             'deep main': reviewFilter(mode.admin, key, mode.reverse),
             'deep new': scalarStreamFilter(scope(mode), { kind: 'legacy', legacyKind: 'date', ...key }, mode.reverse),
           };
+          const singlePass = mode.reverse && !indexed;
           for (const [label, filter] of Object.entries(queries)) {
+            if (singlePass && label === 'first new') continue;
             const ex = await explainQuery(col, filter, sort, limit);
             console.log(`EXPLAIN ${mode.name} ${label} indexed=${indexed}`, JSON.stringify(ex));
             assert.equal(ex.returned, limit);
@@ -235,8 +303,26 @@ async function main() {
               assert.ok(ex.keys <= limit * 2 && ex.docs <= limit * 4, JSON.stringify(ex));
             }
           }
+          if (singlePass) continue;
           const arrays = await explainQuery(col, arrayPhaseFilter(scope(mode), null, mode.reverse), { _id: order }, limit);
           console.log(`EXPLAIN ${mode.name} arrays indexed=${indexed}`, JSON.stringify(arrays));
+          if (indexed) assert.ok(arrays.docs === 0 && arrays.keys <= 2, JSON.stringify(arrays));
+        }
+        if (!indexed) {
+          const ex = await col.aggregate(reverseScanPipeline({ isApproved: true }, null, 11, { createdAt: 1 })).explain('executionStats');
+          const stats = ex.executionStats ?? ex.stages?.[0]?.$cursor?.executionStats;
+          console.log('EXPLAIN reverse first single-pass indexed=false', JSON.stringify({ docs: stats?.totalDocsExamined }));
+          assert.equal(stats?.totalDocsExamined, 50_000);
+        }
+        const ops = await profiled(() => readReviewPage({ admin: false, limit: 1, reverse: true }));
+        const docs = ops.reduce((sum, op) => sum + Number(op.docsExamined ?? 0), 0);
+        console.log(`PROFILE reverse first indexed=${indexed} ops=${ops.length} docs=${docs}`);
+        if (indexed) {
+          assert.equal(ops.length, 2);
+          assert.ok(docs > 0 && docs <= 8, `reverse first page examined ${docs} docs`);
+        } else {
+          assert.equal(ops.length, 1);
+          assert.equal(docs, 50_000);
         }
       }
     });
