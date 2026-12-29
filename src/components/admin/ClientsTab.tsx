@@ -8,8 +8,10 @@ import NextAppointmentModal from './NextAppointmentModal';
 import { formatSlotUk } from '@/lib/appointments';
 import {
   applyReconciledClient,
+  checkClientUpdates,
+  clearConfirmedNoteDraft,
   clientDeleteOutcomeFromStatus,
-  clientUpdatesPersisted,
+  clientListAnchor,
   clientWriteOutcomeFromNetwork,
   interpretPatchResponse,
   mergeClientsById,
@@ -17,8 +19,17 @@ import {
   readClientFromStateBody,
   readPatchClientBody,
   reconcileUnknownClientCheck,
+  restoreClientAt,
   selectionStillCurrent,
+  type ClientListAnchor,
 } from '@/lib/clients-list-state';
+
+type DeleteRestore = {
+  requestId: number;
+  search: string;
+  sort: string;
+  anchor: ClientListAnchor;
+};
 
 interface Visit {
   date: string;
@@ -128,7 +139,12 @@ export default function ClientsTab() {
   const searchRef = useRef(search);
   const sortRef = useRef(sortBy);
   const [pendingChecks, setPendingChecks] = useState<
-    { client: Client; kind: 'write' | 'delete'; updates?: Partial<Client> }[]
+    {
+      client: Client;
+      kind: 'write' | 'delete';
+      updates?: Partial<Client>;
+      restore?: DeleteRestore;
+    }[]
   >([]);
   const [checkingId, setCheckingId] = useState<string | null>(null);
 
@@ -312,11 +328,33 @@ export default function ClientsTab() {
     [],
   );
 
+  const restoreDeletedClient = useCallback(
+    (client: Client, restore: DeleteRestore | undefined) => {
+      if (!restore) return;
+      const isCurrent = () =>
+        selectionStillCurrent({
+          requestId: restore.requestId,
+          currentRequestId: requestSeqRef.current,
+          search: restore.search,
+          currentSearch: searchRef.current,
+          sort: restore.sort,
+          currentSort: sortRef.current,
+        });
+      if (!isCurrent()) return;
+      setClients((prev) => {
+        if (!isCurrent() || removedIdsRef.current.has(client._id)) return prev;
+        return restoreClientAt(prev, client, restore.anchor);
+      });
+    },
+    [],
+  );
+
   const syncUnknownClient = useCallback(
     async (
       client: Client,
       kind: 'write' | 'delete',
       updates?: Partial<Client>,
+      restore?: DeleteRestore,
     ) => {
       const seq = (writeSeqRef.current.get(client._id) || 0) + 1;
       writeSeqRef.current.set(client._id, seq);
@@ -325,7 +363,7 @@ export default function ClientsTab() {
       const requestSort = sortRef.current;
       setPendingChecks((prev) => {
         const without = prev.filter((item) => item.client._id !== client._id);
-        return [...without, { client, kind, updates }];
+        return [...without, { client, kind, updates, restore }];
       });
       setCheckingId(client._id);
       try {
@@ -364,31 +402,40 @@ export default function ClientsTab() {
         }
         if (result === 'present') {
           const raw = readClientFromStateBody(parsed.body, client._id);
+          const check =
+            raw && kind === 'write' && updates
+              ? checkClientUpdates(raw, updates as Record<string, unknown>)
+              : null;
+          if (check === 'incomplete') {
+            toast.error('Не вдалося перевірити стан клієнта');
+            return;
+          }
           const serverClient = raw ? asClient(raw, client) : null;
           if (serverClient) {
             removedIdsRef.current.delete(client._id);
-            if (selectionCurrent) {
+            if (kind === 'delete') {
+              restoreDeletedClient(serverClient, restore);
+            } else if (selectionCurrent) {
               applyServerClient(serverClient, false);
             }
-            if (kind === 'write' && updates) {
-              const persisted = clientUpdatesPersisted(
-                serverClient as unknown as Record<string, unknown>,
-                updates as Record<string, unknown>,
+            if (check === 'mismatch') {
+              toast.error('Зміни не збереглися');
+              setPendingChecks((prev) =>
+                prev.filter((item) => item.client._id !== client._id),
               );
-              if (!persisted) {
-                toast.error('Зміни не збереглися');
-                setPendingChecks((prev) =>
-                  prev.filter((item) => item.client._id !== client._id),
+              void refreshUpcoming();
+              return;
+            }
+            if (check === 'persisted') {
+              if (selectionCurrent) {
+                setNoteDrafts((prev) =>
+                  clearConfirmedNoteDraft(
+                    prev,
+                    client._id,
+                    updates as Record<string, unknown>,
+                  ),
                 );
-                void refreshUpcoming();
-                return;
               }
-              setNoteDrafts((prev) => {
-                if (!(client._id in prev)) return prev;
-                const next = { ...prev };
-                delete next[client._id];
-                return next;
-              });
               toast.success('Оновлено!');
             }
           }
@@ -408,7 +455,7 @@ export default function ClientsTab() {
         }
       }
     },
-    [applyServerClient, refreshUpcoming],
+    [applyServerClient, refreshUpcoming, restoreDeletedClient],
   );
 
   const updateClient = async (
@@ -451,12 +498,11 @@ export default function ClientsTab() {
         if (raw && selectionCurrent) {
           applyServerClient(asClient(raw, current), false);
         }
-        setNoteDrafts((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
+        if (raw && selectionCurrent) {
+          setNoteDrafts((prev) =>
+            clearConfirmedNoteDraft(prev, id, updates as Record<string, unknown>),
+          );
+        }
         toast.success('Оновлено!');
         void refreshUpcoming();
         return;
@@ -498,6 +544,10 @@ export default function ClientsTab() {
     const requestId = requestSeqRef.current;
     const requestSearch = searchRef.current;
     const requestSort = sortRef.current;
+    const anchor = clientListAnchor(clients, clientId);
+    const restore: DeleteRestore | undefined = anchor
+      ? { requestId, search: requestSearch, sort: requestSort, anchor }
+      : undefined;
     removedIdsRef.current.add(clientId);
     setClients((prev) => prev.filter((item) => item._id !== clientId));
     setUpcomingSoon((prev) => prev.filter((item) => item._id !== clientId));
@@ -507,14 +557,6 @@ export default function ClientsTab() {
       });
       if (writeSeqRef.current.get(clientId) !== seq) return;
       const outcome = clientDeleteOutcomeFromStatus(res.status);
-      const selectionCurrent = selectionStillCurrent({
-        requestId,
-        currentRequestId: requestSeqRef.current,
-        search: requestSearch,
-        currentSearch: searchRef.current,
-        sort: requestSort,
-        currentSort: sortRef.current,
-      });
       if (outcome === 'removed') {
         toast.success('Клієнта видалено');
         setTotal((prev) => Math.max(0, prev - 1));
@@ -522,18 +564,16 @@ export default function ClientsTab() {
         return;
       }
       removedIdsRef.current.delete(clientId);
-      if (current && selectionCurrent) {
-        setClients((prev) =>
-          prev.some((item) => item._id === clientId) ? prev : [...prev, current],
-        );
-      }
+      if (current) restoreDeletedClient(current, restore);
       toast.error('Помилка при видаленні');
       void refreshUpcoming();
     } catch {
       if (writeSeqRef.current.get(clientId) !== seq) return;
       clientWriteOutcomeFromNetwork();
       toast.error('Результат видалення невідомий');
-      if (current) await syncUnknownClient(current, 'delete');
+      if (current) {
+        await syncUnknownClient(current, 'delete', undefined, restore);
+      }
     } finally {
       setDeleteModal({ isOpen: false, clientId: null, clientName: '' });
     }
@@ -674,7 +714,12 @@ export default function ClientsTab() {
               type="button"
               onClick={() => {
                 for (const item of pendingChecks) {
-                  void syncUnknownClient(item.client, item.kind, item.updates);
+                  void syncUnknownClient(
+                    item.client,
+                    item.kind,
+                    item.updates,
+                    item.restore,
+                  );
                 }
               }}
               disabled={Boolean(checkingId)}

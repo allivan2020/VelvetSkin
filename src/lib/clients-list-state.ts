@@ -119,48 +119,90 @@ function visitSignature(visit: unknown): string {
   ].join('\u0002');
 }
 
+const CLIENT_STRING_UPDATE_FIELDS = [
+  'generalNotes',
+  'nextAppointment',
+  'nextAppointmentTime',
+  'nextAppointmentService',
+] as const;
+
+function hasOwn(value: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function isServerVisit(visit: unknown): boolean {
+  return (
+    isRecord(visit) &&
+    typeof visit.date === 'string' &&
+    Array.isArray(visit.zones) &&
+    visit.zones.every((zone) => typeof zone === 'string') &&
+    typeof visit.notes === 'string' &&
+    typeof visit.price === 'number' &&
+    Number.isFinite(visit.price)
+  );
+}
+
+export type ClientUpdatesCheck = 'persisted' | 'mismatch' | 'incomplete';
+
+/** Inspects the raw server payload; never pass a client merged with fallbacks. */
+export function checkClientUpdates(
+  client: Record<string, unknown>,
+  updates: Record<string, unknown>,
+): ClientUpdatesCheck {
+  let mismatch = false;
+  for (const field of CLIENT_STRING_UPDATE_FIELDS) {
+    const expected = updates[field];
+    if (expected === undefined) continue;
+    const actual = client[field];
+    if (!hasOwn(client, field) || typeof actual !== 'string') {
+      return 'incomplete';
+    }
+    if (typeof expected !== 'string') return 'incomplete';
+    if (actual !== expected) mismatch = true;
+  }
+  if (updates.visits !== undefined) {
+    const actual = client.visits;
+    if (
+      !Array.isArray(updates.visits) ||
+      !hasOwn(client, 'visits') ||
+      !Array.isArray(actual) ||
+      !actual.every(isServerVisit)
+    ) {
+      return 'incomplete';
+    }
+    if (updates.visits.length !== actual.length) {
+      mismatch = true;
+    } else {
+      for (let i = 0; i < updates.visits.length; i += 1) {
+        if (visitSignature(updates.visits[i]) !== visitSignature(actual[i])) {
+          mismatch = true;
+          break;
+        }
+      }
+    }
+  }
+  return mismatch ? 'mismatch' : 'persisted';
+}
+
 export function clientUpdatesPersisted(
   client: Record<string, unknown>,
   updates: Record<string, unknown>,
 ): boolean {
-  if (
-    updates.generalNotes !== undefined &&
-    String(client.generalNotes ?? '') !== String(updates.generalNotes ?? '')
-  ) {
-    return false;
-  }
-  if (
-    updates.nextAppointment !== undefined &&
-    String(client.nextAppointment ?? '') !== String(updates.nextAppointment ?? '')
-  ) {
-    return false;
-  }
-  if (
-    updates.nextAppointmentTime !== undefined &&
-    String(client.nextAppointmentTime ?? '') !==
-      String(updates.nextAppointmentTime ?? '')
-  ) {
-    return false;
-  }
-  if (
-    updates.nextAppointmentService !== undefined &&
-    String(client.nextAppointmentService ?? '') !==
-      String(updates.nextAppointmentService ?? '')
-  ) {
-    return false;
-  }
-  if (updates.visits !== undefined) {
-    if (!Array.isArray(updates.visits) || !Array.isArray(client.visits)) {
-      return false;
-    }
-    if (updates.visits.length !== client.visits.length) return false;
-    for (let i = 0; i < updates.visits.length; i += 1) {
-      if (visitSignature(updates.visits[i]) !== visitSignature(client.visits[i])) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return checkClientUpdates(client, updates) === 'persisted';
+}
+
+/** Drops a note draft only when it is still the value this write confirmed. */
+export function clearConfirmedNoteDraft(
+  drafts: Record<string, string>,
+  id: string,
+  updates: Record<string, unknown> | undefined,
+): Record<string, string> {
+  const confirmed = updates?.generalNotes;
+  if (typeof confirmed !== 'string') return drafts;
+  if (!(id in drafts) || drafts[id] !== confirmed) return drafts;
+  const next = { ...drafts };
+  delete next[id];
+  return next;
 }
 
 export function interpretPatchResponse(input: {
@@ -204,4 +246,46 @@ export function applyReconciledClient<T extends { _id: string }>(
   }
   if (!allowInsert) return current;
   return [...current, client];
+}
+
+export type ClientListAnchor = {
+  index: number;
+  before: string[];
+  after: string[];
+};
+
+export function clientListAnchor<T extends { _id: string }>(
+  list: T[],
+  id: string,
+): ClientListAnchor | null {
+  const index = list.findIndex((item) => item._id === id);
+  if (index < 0) return null;
+  return {
+    index,
+    before: list
+      .slice(0, index)
+      .reverse()
+      .map((item) => item._id),
+    after: list.slice(index + 1).map((item) => item._id),
+  };
+}
+
+export function restoreClientAt<T extends { _id: string }>(
+  current: T[],
+  client: T,
+  anchor: ClientListAnchor,
+): T[] {
+  if (current.some((item) => item._id === client._id)) {
+    return replaceClientById(current, client);
+  }
+  const positions = new Map(current.map((item, i) => [item._id, i]));
+  let at = Math.min(anchor.index, current.length);
+  const previous = anchor.before.find((id) => positions.has(id));
+  const following = anchor.after.find((id) => positions.has(id));
+  if (previous !== undefined) {
+    at = (positions.get(previous) as number) + 1;
+  } else if (following !== undefined) {
+    at = positions.get(following) as number;
+  }
+  return [...current.slice(0, at), client, ...current.slice(at)];
 }

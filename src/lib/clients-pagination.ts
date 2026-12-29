@@ -72,23 +72,46 @@ export function phoneFlexibleRegex(digits: string): string {
     .join('[\\s\\-().]*');
 }
 
+/**
+ * Accepted leads keep their contact in Client.phone, so that field may hold
+ * a Telegram handle: @name, a t.me link, or a bare username.
+ */
+const TELEGRAM_CONTACT_PATTERN =
+  '^\\s*@|(?:^|[/\\s.])(?:t|telegram)\\.me/|^\\s*[a-z0-9_]*[a-z_][a-z0-9_]*\\s*$';
+
+function telegramContactRegex() {
+  return { $regex: TELEGRAM_CONTACT_PATTERN, $options: 'i' };
+}
+
 export function clientsSearchFilter(q: string): Record<string, unknown> {
   if (!q) return {};
   const pattern = escapeRegex(q);
   const rx = { $regex: pattern, $options: 'i' };
   const phoneQuery = isPhoneSearchQuery(q);
-  const telegramQuery = q.trim().startsWith('@');
+  const trimmed = q.trim();
+  const telegramQuery = trimmed.startsWith('@');
   const clauses: Record<string, unknown>[] = [{ name: rx }, { source: rx }];
-  if (!telegramQuery) {
-    clauses.push({ phone: rx });
-  }
-  if (!phoneQuery) {
-    clauses.push({ telegram: rx });
-  }
   if (phoneQuery) {
     clauses.push({
-      phone: { $regex: phoneFlexibleRegex(phoneSearchDigits(q)) },
+      $and: [
+        { phone: { $not: telegramContactRegex() } },
+        { phone: { $regex: phoneFlexibleRegex(phoneSearchDigits(q)) } },
+      ],
     });
+    return { $or: clauses };
+  }
+  clauses.push({ phone: rx }, { telegram: rx });
+  if (telegramQuery) {
+    const handle = trimmed.slice(1).trim();
+    if (handle) {
+      const handleRx = { $regex: escapeRegex(handle), $options: 'i' };
+      clauses.push(
+        { telegram: handleRx },
+        {
+          $and: [{ phone: telegramContactRegex() }, { phone: handleRx }],
+        },
+      );
+    }
   }
   return { $or: clauses };
 }
