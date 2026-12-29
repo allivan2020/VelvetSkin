@@ -16,10 +16,15 @@ async function main() {
     const page = async (admin: boolean, query = '') => {
       const res = await get(admin, query);
       assert.equal(res.status, 200);
-      const data = await res.json() as { _id: string }[];
+      const data = await res.json() as { _id: string; name: string; source?: string }[];
       assert.ok(Array.isArray(data));
       if (!admin) for (const row of data) {
-        assert.deepEqual(Object.keys(row).sort(), ['_id','createdAt','formattedDate','name','source','text']);
+        const keys = ['_id', 'createdAt', 'formattedDate', 'name', 'text'];
+        if (Number(row.name.slice(5)) % 2 === 1) {
+          keys.push('source');
+          assert.equal(row.source, 'Сайт');
+        }
+        assert.deepEqual(Object.keys(row).sort(), keys.sort());
       }
       return { ids: data.map(row => row._id), cursor: res.headers.get('X-Next-Cursor') };
     };
@@ -30,6 +35,7 @@ async function main() {
         await col.insertMany(Array.from({ length: Math.min(n-i,1000) }, (_, k) => ({
           name: 'Test ' + (i+k), text: k ? 'text' : 'x'.repeat(2000),
           isApproved: true, idempotencyKey: 'private',
+          ...(k%2 === 1 ? { source: 'Сайт' } : {}),
           ...(k%9 === 0 ? {} : { createdAt: k%9 === 1 ? null :
             k%9 === 2 ? 'legacy' : k%9 === 3 ? '2024-01-01' : new Date(0) }),
         })));

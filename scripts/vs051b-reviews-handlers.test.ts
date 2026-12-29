@@ -32,7 +32,7 @@ async function waitForCarousel(page: Page) {
     waitUntil: 'domcontentloaded',
   });
   await page.waitForSelector('#reviews .glass h3');
-  await page.waitForSelector("#reviews .glass.cursor-grab button");
+  await page.waitForSelector('#reviews .glass.cursor-grab');
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(700);
 }

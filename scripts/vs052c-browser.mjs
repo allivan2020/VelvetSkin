@@ -31,8 +31,21 @@ try {
       await page.waitForSelector('#reviews .glass h3');
       await page.evaluate(()=>document.querySelector('#reviews .glass').parentElement.scrollIntoView({block:'center',behavior:'instant'}));
       await page.waitForTimeout(1000);
-      console.log(locale,width,await page.locator('#reviews .glass h3').count());
+      const cards = page.locator('#reviews .glass h3');
+      assert.ok(await cards.count() <= 5);
+      assert.equal(await page.locator('#reviews .glass.cursor-grab').count(), 1);
+      assert.equal(await page.locator('#reviews button[aria-label] + div > .rounded-full').count(), 7);
+      console.log(locale,width,await cards.count());
       await page.screenshot({path:'shots/'+(locale||'uk')+width+'.png'});
+      if (!locale && width === 390) {
+        await page.locator('#reviews .glass.cursor-grab button').click();
+        const dialog = page.locator('[aria-labelledby="full-review-title"]');
+        await dialog.waitFor();
+        await page.waitForTimeout(500);
+        await page.screenshot({path:'shots/full-review.png'});
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({state:'detached'});
+      }
     }
   }
   const active = page.locator('#reviews .glass.cursor-grab h3');
