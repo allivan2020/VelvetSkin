@@ -1,8 +1,9 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
+import { useReviewPages } from './useReviewPages';
 import Link from 'next/link';
 import { useTranslations } from 'next-intl';
 import {
@@ -91,18 +92,23 @@ interface ReviewType {
 
 const Reviews = ({
   initialReviews = [],
+  initialCursor = null,
   initialStatus = 'ready',
 }: {
   initialReviews?: ApprovedReview[];
+  initialCursor?: string | null;
   initialStatus?: 'ready' | 'error';
 }) => {
   const t = useTranslations('Reviews');
 
-  const [reviews, setReviews] = useState<ReviewType[]>(initialReviews);
-  const [loadState, setLoadState] = useState<
-    'loading' | 'ready' | 'error'
-  >(initialStatus === 'error' ? 'error' : 'ready');
-  const [activeIndex, setActiveIndex] = useState(0);
+  const { reviews, activeIndex, loadState, loadReviews, nextReview, prevReview, retryPage, gap } =
+    useReviewPages(initialReviews, initialCursor, initialStatus === 'error');
+  const count = reviews.length;
+  const dotCount = Math.min(7, count);
+  const dotStart = Math.max(0, Math.min(activeIndex - 3, count - dotCount));
+  const indexes = useMemo(() => Array.from({ length: Math.min(count, 5) }, (_, i) =>
+    (activeIndex + i - Math.min(2, Math.floor(count / 2)) + count) % count,
+  ), [activeIndex, count]);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [fullReview, setFullReview] = useState<ReviewType | null>(null);
   const [overflowById, setOverflowById] = useState<Record<string, boolean>>({});
@@ -125,34 +131,6 @@ const Reviews = ({
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modalSessionRef = useRef(0);
   const [allowCaptchalessRetry, setAllowCaptchalessRetry] = useState(false);
-
-  const loadReviews = async () => {
-    setLoadState('loading');
-    try {
-      const response = await fetch('/api/reviews', { cache: 'no-store' });
-      if (!response.ok) {
-        setLoadState('error');
-        return;
-      }
-      const data = await response.json();
-      if (!Array.isArray(data)) {
-        setLoadState('error');
-        return;
-      }
-      setReviews(
-        (data as ReviewType[]).map((review) => ({
-          ...review,
-          formattedDate:
-            review.formattedDate || formatReviewDateUTC(review.createdAt),
-        })),
-      );
-      setActiveIndex(0);
-      setLoadState('ready');
-    } catch (error) {
-      console.error('Error loading reviews', error);
-      setLoadState('error');
-    }
-  };
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current) {
@@ -268,7 +246,8 @@ const Reviews = ({
 
   useEffect(() => {
     const nextOffsets: Record<string, number> = {};
-    reviews.forEach((review, index) => {
+    indexes.forEach((index) => {
+      const review: ReviewType = reviews[index];
       nextOffsets[review._id] = carouselCardMotion(
         index,
         activeIndex,
@@ -276,16 +255,7 @@ const Reviews = ({
       ).offset;
     });
     prevOffsetRef.current = nextOffsets;
-  }, [activeIndex, reviews]);
-
-  const nextReview = () => {
-    if (reviews.length > 0)
-      setActiveIndex((prev) => (prev + 1) % reviews.length);
-  };
-  const prevReview = () => {
-    if (reviews.length > 0)
-      setActiveIndex((prev) => (prev - 1 + reviews.length) % reviews.length);
-  };
+  }, [activeIndex, reviews, indexes]);
 
   const resetCaptcha = () => {
     setCaptchaToken(null);
@@ -474,12 +444,17 @@ const Reviews = ({
             </div>
           ) : (
             <AnimatePresence initial={false}>
-              {reviews.map((review, index) => {
+              {indexes.map((index) => {
+                const review: ReviewType = reviews[index];
                 const card = carouselCardMotion(
                   index,
                   activeIndex,
                   reviews.length,
                 );
+                if (gap !== null && (
+                  (activeIndex === gap - 1 && card.offset === 1) ||
+                  (activeIndex === gap % count && card.offset === -1 && gap !== count)
+                )) return null;
                 const previousOffset = prevOffsetRef.current[review._id];
                 const wrapped =
                   previousOffset !== undefined &&
@@ -597,6 +572,11 @@ const Reviews = ({
           )}
         </div>
 
+        {retryPage && (
+          <div role="alert" className="text-center text-brand-bronze mb-4">
+            {t('errorTitle')} <button type="button" className="underline" onClick={retryPage}>{t('retry')}</button>
+          </div>
+        )}
         {shouldShowCarouselNav(reviews.length) && (
           <div className="flex justify-center items-center gap-10 md:gap-14 mb-14 relative z-20">
             <button
@@ -611,10 +591,10 @@ const Reviews = ({
               </span>
             </button>
             <div className="flex gap-2.5">
-              {reviews.map((_, i) => (
+              {Array.from({ length: dotCount }, (_, i) => (
                 <div
                   key={i}
-                  className={`w-1.5 h-1.5 rounded-full transition-all ${i === activeIndex ? 'bg-brand-bronze scale-125' : 'bg-brand-bronze/25'}`}
+                  className={`w-1.5 h-1.5 rounded-full transition-all ${i + dotStart === activeIndex ? 'bg-brand-bronze scale-125' : 'bg-brand-bronze/25'}`}
                 />
               ))}
             </div>

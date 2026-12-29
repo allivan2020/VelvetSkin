@@ -24,8 +24,8 @@ export default async function ReviewsSection() {
   await connection();
 
   try {
-    const reviews = await getApprovedReviews();
-    return <Reviews initialReviews={reviews} initialStatus="ready" />;
+    const { reviews, nextCursor } = await getApprovedReviews();
+    return <Reviews initialReviews={reviews} initialCursor={nextCursor} initialStatus="ready" />;
   } catch (error) {
     console.error('Failed to load approved reviews:', error);
     return <Reviews initialReviews={[]} initialStatus="error" />;

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import connectToDatabase from '@/lib/mongodb';
-import { findCollectionWithAbort } from '@/lib/mongo-abort';
+import { readReviewPage, reviewHeaders, reviewOptions } from '@/lib/reviews';
 import { serializeReviewForAdmin } from '@/lib/crm-serialize';
 import {
   isMongoUnavailableError,
@@ -13,19 +13,21 @@ import {
   patchReviewSchema,
 } from '@/lib/validation';
 
-export async function GET() {
+export function GET(): Promise<Response>;
+export function GET(req: Request): Promise<Response>;
+export async function GET(req?: Request) {
+  const options = reviewOptions(req, true);
+  if (!options) return errorResponse('Некоректна сторінка', 400);
   try {
-    await connectToDatabase();
-    const reviews = await findCollectionWithAbort(
-      Review.collection.name,
-      {},
-      { sort: { createdAt: -1 } },
-    );
-    return NextResponse.json(
-      reviews.map((review) =>
-        serializeReviewForAdmin(review as Record<string, unknown>),
-      ),
-    );
+    const params = new URLSearchParams(req && new URL(req.url).search);
+    const id = params.get('id');
+    if (id !== null && (!objectIdSchema.safeParse(id).success || params.size !== 1)) {
+      return errorResponse('Некоректний ID', 400);
+    }
+    const { rows, nextCursor } = await readReviewPage(options, id ?? undefined);
+    const reviews = rows.map(serializeReviewForAdmin);
+    if (id && !reviews.length) return errorResponse('Відгук не знайдено', 404);
+    return NextResponse.json(id ? { review: reviews[0] } : reviews, { headers: reviewHeaders(nextCursor) });
   } catch (e) {
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);
@@ -69,7 +71,7 @@ export async function DELETE(req: Request) {
     const deleted = await Review.findByIdAndDelete(idResult.data);
     if (!deleted) return errorResponse('Відгук не знайдено', 404);
 
-    return NextResponse.json({ message: 'Видалено' });
+    return NextResponse.json({ message: 'Видалено', deletedId: String(deleted._id) });
   } catch (e) {
     return errorResponse('Помилка видалення', 500, e);
   }
