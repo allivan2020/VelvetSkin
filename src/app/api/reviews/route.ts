@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { errorResponse } from '@/lib/api-helpers';
-import { getApprovedReviews } from '@/lib/reviews';
+import { getApprovedReviews, reviewHeaders, reviewOptions } from '@/lib/reviews';
 import { createPublicReview } from '@/lib/create-review';
 import {
   isMongoUnavailableError,
@@ -9,12 +9,14 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export function GET(): Promise<Response>;
+export function GET(req: Request): Promise<Response>;
+export async function GET(req?: Request) {
+  const options = reviewOptions(req, false);
+  if (!options) return errorResponse('Некоректна сторінка', 400);
   try {
-    const reviews = await getApprovedReviews();
-    return NextResponse.json(reviews, {
-      headers: { 'Cache-Control': 'no-store' },
-    });
+    const { reviews, nextCursor } = await getApprovedReviews(options);
+    return NextResponse.json(reviews, { headers: reviewHeaders(nextCursor) });
   } catch (e) {
     if (isMongoUnavailableError(e)) {
       return errorResponse(MONGO_UNAVAILABLE_MESSAGE, 503);

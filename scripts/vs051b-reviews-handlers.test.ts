@@ -29,9 +29,10 @@ type HandlerBag = {
 
 async function waitForCarousel(page: Page) {
   await page.goto(`${BASE_URL}/?f3=${Date.now()}#reviews`, {
-    waitUntil: 'networkidle',
+    waitUntil: 'domcontentloaded',
   });
   await page.waitForSelector('#reviews .glass h3');
+  await page.waitForSelector('#reviews .glass.cursor-grab');
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(700);
 }
@@ -174,6 +175,9 @@ async function main() {
     isMobile: true,
   });
   const page = await context.newPage();
+  // Keep the carousel test independent of analytics, maps and third-party widgets.
+  await page.route('**/*', route => new URL(route.request().url()).origin === new URL(BASE_URL).origin
+    ? route.continue() : route.abort());
 
   try {
     await run('left swipe then independent tap opens the full review', async () => {

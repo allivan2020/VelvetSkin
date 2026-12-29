@@ -22,6 +22,7 @@
     "test:vs052b-handlers": "tsx scripts/vs052b-clients-handlers.test.ts",
     "test:vs052b-r1r4": "tsx scripts/vs052b-r1r4.test.ts",
     "test:vs052b-r1r4-handlers": "tsx scripts/vs052b-r1r4-handlers.test.ts",
+    "test:vs052c": "node --import tsx scripts/vs052c-reviews.test.ts",
     "test:vs052b-r5-handlers": "tsx scripts/vs052b-r5-handlers.test.ts"
   },
   "dependencies": {
